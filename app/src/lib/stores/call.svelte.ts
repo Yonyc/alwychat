@@ -2,11 +2,12 @@
 // or in Rust where the webview has no WebRTC (Linux desktop: `native`; pictures arrive as frames,
 // see nativeVideo.svelte.ts).
 import { inBody } from "$lib/layout";
-import { loudness, playCue, type CallCue } from "$lib/callSounds";
+import { loudness, playCue, startRingback, stopRingback, type CallCue } from "$lib/callSounds";
 import type { AudioCaptureOptions, LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteAudioTrack, RemoteParticipant, RemoteTrack, Room, Track as LkTrack } from "livekit-client";
 import type { MatrixKeyProvider as KeyProvider } from "$lib/callKeys";
 import {
   isAndroid,
+  touchKeyboard,
   launchCall,
   onCallLink,
   type CallLink,
@@ -28,6 +29,7 @@ import {
   nativeCallSetMutedForMe,
   nativeCallSetSoundboardOff,
   nativeCallSetSoundboardVolume,
+  nativeCallSetMicGain,
   nativeCallSetVolume,
   nativeCallSetSetup,
   nativeCallSetCamera,
@@ -39,6 +41,8 @@ import {
   type NativeAudioSetup,
   type NativeCallMember,
   roomMembers,
+  ringState,
+  ringEveryone,
   ringUser,
   raiseHand,
   callReact,
@@ -68,10 +72,16 @@ import {
 import { MediaQuery } from "svelte/reactivity";
 import { startRinging, stopRinging } from "$lib/ringtone";
 import { nav } from "./nav.svelte";
+import { appLock } from "./applock.svelte";
 import { chatList } from "./chatList.svelte";
 import { nativeVideo } from "./nativeVideo.svelte";
 import { WinShare, winShareSupported } from "./winShare";
+import { oneSidedMic, setMicGain } from "$lib/oneSidedMic";
 import { tr } from "$lib/i18n/index.svelte";
+import { confirm } from "./confirm.svelte";
+import { contextMenu } from "./menu.svelte";
+import { friendlyError } from "$lib/errors";
+import { deviceError, type CallDevice } from "$lib/deviceErrors";
 
 // livekit-client is a large part of the app's code and only calls in the web view need it
 // (never Linux, which has its own engine): it's loaded when the first such call starts.
@@ -89,9 +99,13 @@ const PHONE = isAndroid || /iPhone|iPad/.test(navigator.userAgent);
 
 type Ring = Extract<CallSignal, { kind: "ring" }>;
 /** A 1:1 call nobody answers ends after this. */
-const NO_ANSWER_MS = 45_000;
+const NO_ANSWER_MS = 60_000;
 /** How long a ring into a call lasts (the core's ring lifetime). */
-const INVITE_RING_MS = 30_000;
+const INVITE_RING_MS = 60_000;
+/** Starting a call in a group with more other people than this asks before ringing them all. */
+const RING_ALL_ASKS = 50;
+/** More people rung than this: one line of small faces instead of a tile each. */
+const RUNG_TILES = 3;
 
 /** Someone we rang into the call. "calling": sent, no device said it rings (it may still: only
  * AlwyChat says so); "ringing": rings on `devices` of theirs. */
@@ -126,8 +140,10 @@ export interface Waiting {
   name: string;
   avatar: string | null;
   /** "ringing": one of their devices said it rings (AlwyChat only; other apps never say). */
-  status: "calling" | "ringing";
+  status: Invite["status"];
 }
+/** Still being called. */
+const rings = (i: { status: Invite["status"] } | undefined) => i?.status === "calling" || i?.status === "ringing";
 
 type Status = "connecting" | "connected" | "reconnecting";
 
@@ -152,6 +168,8 @@ export interface CallPrefs {
   muted: string[];
   /** How loud soundboard sounds are for us, ours and others' (0–1). */
   soundboardVolume: number;
+  /** "Microphone volume": gain on our own mic, 0–4 (1 = as the system gives it). */
+  micVolume: number;
   /** The "Call sounds" slider, 0–1 (0 = off; callSounds.ts turns it into loudness). */
   callSoundLevel: number;
   /** How loud in-call reactions' sounds (Element Call's) are for us, 0–1 (0 = none). */
@@ -212,6 +230,8 @@ export const SCREEN_CHOICES: { id: ScreenQuality; label: () => string; hint: () 
 
 /** Someone in a call or a voice channel, as the person menu shows them. */
 export interface CallPerson {
+  /** From the call view: show them big (the menu offers it). */
+  showBig?: () => void;
   userId: string;
   name: string;
   avatar: string | null;
@@ -236,6 +256,7 @@ function loadPrefs(): CallPrefs {
     volumes: {},
     muted: [],
     soundboardVolume: 1,
+    micVolume: 1,
     callSoundLevel: 0.5,
     reactionVolume: 1,
     btListenMode: false,
@@ -260,6 +281,15 @@ function loadPrefs(): CallPrefs {
   }
 }
 
+/** Someone is writing on a computer: a call coming in doesn't cover the message, and the
+ * keyboard doesn't go on typing behind it. */
+function writing() {
+  const el = document.activeElement;
+  if (touchKeyboard || !(el instanceof HTMLElement)) return false;
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) return el.value !== "";
+  return el.isContentEditable && !!el.textContent;
+}
+
 /** "@alex:example.org:DEVICE" → "@alex:example.org" (user IDs contain a colon themselves). */
 const userOf = (identity: string) => {
   const cut = identity.lastIndexOf(":");
@@ -271,6 +301,10 @@ class CallStore {
   roomName = $state("");
   /** The call is in a 1:1 chat (nobody else to ring into it). */
   isDm = $state(false);
+  /** The call is a voice channel (people drop in; nobody expects it to ring). */
+  isVoice = $state(false);
+  /** What we joined and how, to call again or rejoin after it ended. */
+  #joined: { room: RoomSummary; video: boolean } | null = null;
   status = $state<Status | null>(null);
   error = $state<string | null>(null);
   micOn = $state(true);
@@ -398,24 +432,43 @@ class CallStore {
   /** People rung into this call, by user ID (until they join). */
   invites = $state<Record<string, Invite>>({});
 
-  /** Who we're ringing and who hasn't joined yet: the other person of a 1:1 call we started,
-   * and people rung in with "Ring someone". Shown as tiles in the call. */
+  /** Who we're calling and who hasn't joined yet: the other person of a 1:1 call we started,
+   * and people rung into a group's call. Those who declined or didn't answer stay in it as long
+   * as somebody else still rings. */
   get waiting(): Waiting[] {
-    const out: Waiting[] = [];
-    const person = (userId: string) => this.people.find((m) => m.user_id === userId);
     if (this.calling) {
-      for (const m of this.people) {
-        if (m.is_me || m.user_id === chatList.userId) continue;
-        out.push({ userId: m.user_id, name: m.name, avatar: m.avatar, status: this.ringingDevices.length ? "ringing" : "calling" });
-      }
+      return this.people
+        .filter((m) => !m.is_me && m.user_id !== chatList.userId)
+        .map((m) => ({ userId: m.user_id, name: m.name, avatar: m.avatar, status: this.ringingDevices.length ? "ringing" : "calling" }));
     }
-    for (const [userId, invite] of Object.entries(this.invites)) {
-      if (invite.status !== "calling" && invite.status !== "ringing") continue;
-      if (out.some((w) => w.userId === userId)) continue;
-      const m = person(userId);
-      out.push({ userId, name: m?.name ?? userId.slice(1).split(":")[0], avatar: m?.avatar ?? null, status: invite.status });
-    }
-    return out;
+    if (!this.ringingOut) return [];
+    const order: Invite["status"][] = ["ringing", "calling", "declined", "no_answer", "failed"];
+    return Object.entries(this.invites)
+      .map(([userId, { status }]) => {
+        const m = this.people.find((p) => p.user_id === userId);
+        return { userId, name: m?.name ?? userId.slice(1).split(":")[0], avatar: m?.avatar ?? null, status };
+      })
+      .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.name.localeCompare(b.name));
+  }
+  /** Somebody is being called right now, and whether one of their devices said it rings. */
+  get ringingOut(): "calling" | "ringing" | null {
+    if (this.calling) return this.ringingDevices.length ? "ringing" : "calling";
+    const all = Object.values(this.invites);
+    return all.some((i) => i.status === "ringing") ? "ringing" : all.some(rings) ? "calling" : null;
+  }
+  /** Many people were rung at once: shown as one line of faces, down to the last one ringing. */
+  manyRung = $state(false);
+  /** In the call without anybody else. */
+  get alone() {
+    return this.status === "connected" && !this.tiles.some((t) => !t.isMe);
+  }
+  /** Somebody else has been in this call with us. */
+  met = $state(false);
+  /** How ringing people in ended, while we're still alone: "Nobody answered". */
+  get unanswered(): "declined" | "no_answer" | "failed" | null {
+    const all = Object.values(this.invites);
+    if (!this.alone || this.met || !all.length || this.ringingOut) return null;
+    return all.every((i) => i.status === "declined") ? "declined" : all.every((i) => i.status === "failed") ? "failed" : "no_answer";
   }
   #inviteTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** The "Ring someone" panel is open in the call view. */
@@ -425,12 +478,34 @@ class CallStore {
   #ringEnd: ReturnType<typeof setTimeout> | undefined;
   #noAnswer: ReturnType<typeof setTimeout> | undefined;
   #listening = false;
-  /** Short message after a call ends on its own ("No answer", "Call declined"). */
-  notice = $state<string | null>(null);
+  /** Short message about a call that is over ("Léa didn't answer"), with a way on from there.
+   * On a computer with the window behind others, it waits until it can be seen. */
+  #tell(message: string, action?: { label: string; run: () => unknown }) {
+    const show = () => contextMenu.flash(message, action);
+    if (touchKeyboard || document.hasFocus()) return show();
+    window.addEventListener("focus", show, { once: true });
+  }
+  /** The notice's button: the same chat, called or joined again (voice or video as before).
+   * `ringing` false: going back into a group's call doesn't ring everyone once more. */
+  #again(label: string, ringing = true) {
+    if (!this.#joined) return undefined;
+    const { room, video } = this.#joined;
+    return { label, run: () => this.start(chatList.rooms.find((r) => r.id === room.id) ?? room, video, ringing, room.is_voice) };
+  }
 
-  #tell(message: string) {
-    this.notice = message;
-    setTimeout(() => this.notice === message && (this.notice = null), 4000);
+  /** The person of the 1:1 call never came. */
+  #nobodyAnswered(roomId: string) {
+    if (!this.calling || this.roomId !== roomId) return;
+    const [message, again] = [tr("{name} didn't answer", { name: this.roomName }), this.#again(tr("Call again"))];
+    void this.leave().then(() => this.#tell(message, again));
+  }
+
+  /** The call ended without us leaving: say so (it used to just vanish). */
+  #cutOff(reason: string) {
+    // Taken out of the call, or the call was closed: not a problem with the connection.
+    const closed = /Removed|Deleted|Closed|Duplicate/i.test(reason);
+    const again = this.#again(tr("Rejoin"), this.isDm);
+    void this.leave().then(() => this.#tell(closed ? tr("Call ended") : tr("The connection was lost and the call ended"), again));
   }
 
   /** Calls run in Rust (Linux desktop): no volume slider yet (mute for me only). */
@@ -446,7 +521,17 @@ class CallStore {
   listen() {
     if (this.#listening) return;
     this.#listening = true;
-    void nativeCalls().then((native) => (this.native = native));
+    // The caller hears it ring while nobody is there yet.
+    $effect.root(() => {
+      $effect(() => {
+        if (this.alone && this.ringingOut && !this.deafened) startRingback(this.prefs.callSoundLevel);
+        else stopRingback();
+      });
+    });
+    void nativeCalls().then((native) => {
+      this.native = native;
+      if (native && this.prefs.micVolume !== 1) void nativeCallSetMicGain(this.prefs.micVolume).catch(() => {});
+    });
     if (isAndroid) {
       // The incoming call notification (the app wasn't on screen when it rang).
       void onCallLink((link) => void this.#link(link));
@@ -515,24 +600,71 @@ class CallStore {
       const invite = this.invites[signal.user_id];
       if (signal.kind === "ringing") {
         if (this.calling && !this.ringingDevices.includes(signal.device_id)) this.ringingDevices = [...this.ringingDevices, signal.device_id];
-        if (invite && invite.status !== "declined" && !invite.devices.includes(signal.device_id))
+        if (invite && rings(invite) && !invite.devices.includes(signal.device_id))
           this.#setInvite(signal.user_id, { status: "ringing", devices: [...invite.devices, signal.device_id] });
       } else if (this.calling) {
-        void this.leave().then(() => this.#tell(tr("Call declined")));
+        const [message, again] = [tr("{name} declined the call", { name: this.roomName }), this.#again(tr("Call again"))];
+        void this.leave().then(() => this.#tell(message, again));
       } else if (invite) {
         this.#setInvite(signal.user_id, { ...invite, status: "declined" });
       }
     });
   }
 
+  /** Others calling while the first one still rings: shown one after the other. */
+  #nextRings: Ring[] = [];
+
   #ring(ring: Ring, alert = true) {
-    if (this.active || this.incoming) return;
+    // Already in that call (we both called), or it rings already.
+    if (ring.room_id === this.roomId || ring.room_id === this.incoming?.room_id) return;
+    if (this.incoming) {
+      if (!this.#nextRings.some((r) => r.room_id === ring.room_id)) this.#nextRings.push(ring);
+      return;
+    }
     this.incoming = ring;
-    this.ringSilenced = false;
-    if (!isAndroid || document.visibilityState === "visible") startRinging();
+    // In a call: a banner with one soft sound, the conversation goes on.
+    const quiet = this.active;
+    this.ringSilenced = quiet;
+    this.ringSmall = quiet || writing();
+    if (quiet) this.#cue("waiting");
+    else if (!isAndroid || document.visibilityState === "visible") startRinging();
     clearTimeout(this.#ringEnd);
-    this.#ringEnd = setTimeout(() => this.stopRing(), Math.max(0, ring.expires_at - Date.now()));
+    this.#ringEnd = setTimeout(() => this.ringGone(ring), Math.max(0, ring.expires_at - Date.now()));
     if (alert) this.#alert(ring);
+  }
+
+  /** The next caller in line, once the one before was dealt with. */
+  #showNextRing() {
+    while (!this.incoming && this.#nextRings.length) {
+      const next = this.#nextRings.shift()!;
+      if (next.expires_at > Date.now()) this.#ring(next);
+      else this.#missed(next);
+    }
+  }
+
+  /** It stopped ringing without an answer here: nobody answered in time, the caller gave up,
+   * or we answered on another device. */
+  ringGone(ring: Ring) {
+    if (this.incoming?.notification_id !== ring.notification_id) return;
+    this.stopRing();
+    this.#missed(ring);
+    this.#showNextRing();
+  }
+
+  #missed(ring: Ring) {
+    // Phone out of sight: it rang in a notification, which may have been declined there.
+    if (isAndroid && document.visibilityState !== "visible") return;
+    // Answered or declined on another device isn't missed (a moment for the server to know).
+    setTimeout(async () => {
+      const state = await ringState(ring.room_id, ring.notification_id).catch(() => null);
+      if (state === "answered" || state === "declined") return;
+      const room = chatList.rooms.find((r) => r.id === ring.room_id);
+      if (this.roomId === ring.room_id || room?.in_call.some((m) => m.user_id === chatList.userId)) return;
+      this.#tell(
+        tr("Missed call from {name}", { name: ring.caller_name }),
+        room && (room.is_dm ? { label: tr("Call back"), run: () => this.start(room, ring.video) } : { label: tr("Open the chat"), run: () => nav.openChat(room.id) }),
+      );
+    }, 1500);
   }
 
   /** Outside the window when the app isn't in front (hidden in the tray, behind other windows,
@@ -569,7 +701,7 @@ class CallStore {
       }
       if (!room) return this.#tell(tr("Couldn't join the call"));
       this.stopRing();
-      await this.join(room, link.video, false);
+      await this.join(room, link.video, false, false, this.#behindLock());
     } else if (link.expires_at > Date.now()) {
       this.#ring(
         {
@@ -589,21 +721,67 @@ class CallStore {
   /** Ring someone into this call (voice channel, group call): only their devices ring. */
   async ringPerson(userId: string) {
     if (!this.roomId) return;
-    this.#setInvite(userId, { status: "calling", devices: [] });
-    clearTimeout(this.#inviteTimers.get(userId));
-    this.#inviteTimers.set(
-      userId,
-      setTimeout(() => {
-        const invite = this.invites[userId];
-        if (invite && (invite.status === "calling" || invite.status === "ringing")) this.#setInvite(userId, { ...invite, status: "no_answer" });
-      }, INVITE_RING_MS),
-    );
+    const roomId = this.roomId;
+    this.#nowCalling([userId]);
     try {
       await ringUser(userId);
     } catch (e) {
       console.warn("ring", e);
-      this.#setInvite(userId, { status: "failed", devices: [] });
+      if (this.roomId === roomId && rings(this.invites[userId])) this.#setInvite(userId, { status: "failed", devices: [] });
     }
+  }
+
+  /** Ring the whole group (one event for all): when we start its call, and "Ring again". */
+  async ringAll() {
+    const roomId = this.roomId;
+    if (!roomId || this.isDm || this.isVoice) return;
+    const joinId = this.#joinCount;
+    const gone = () => this.#joinCount !== joinId || this.roomId !== roomId;
+    // Shown as called right away: their devices may answer "it rings here" before the server
+    // has answered us.
+    await this.#peopleHere;
+    if (gone()) return;
+    const present = new Set(this.tiles.map((t) => t.userId));
+    // Somebody came in the meantime: they get the call's button in the chat like everyone.
+    if (this.tiles.some((t) => !t.isMe) && !this.met) return;
+    const declined = Object.keys(this.invites).filter((id) => this.invites[id].status === "declined");
+    const asked = this.people.map((m) => m.user_id).filter((id) => id !== chatList.userId && !present.has(id) && !declined.includes(id));
+    this.#nowCalling(asked);
+    try {
+      const rung = new Set(await ringEveryone(declined));
+      if (gone()) return;
+      const here = new Set(this.tiles.map((t) => t.userId));
+      for (const id of asked) if (!rung.has(id)) this.#setInvite(id, null);
+      this.#nowCalling([...rung].filter((id) => !this.invites[id] && !here.has(id)));
+    } catch (e) {
+      console.warn("ring everyone", e);
+      if (gone()) return;
+      for (const id of asked) if (rings(this.invites[id])) this.#setInvite(id, { status: "failed", devices: [] });
+    }
+  }
+
+  /** These people are being called from now on, until they answer or it has rung long enough. */
+  #nowCalling(ids: string[]) {
+    if (!ids.length) return;
+    this.invites = { ...this.invites, ...Object.fromEntries(ids.map((id): [string, Invite] => [id, { status: "calling", devices: [] }])) };
+    const ended = () => {
+      const late = ids.filter((id) => this.#inviteTimers.get(id) === timer);
+      for (const id of late) this.#inviteTimers.delete(id);
+      this.invites = Object.fromEntries(
+        Object.entries(this.invites).map(([id, invite]) => [id, late.includes(id) && rings(invite) ? { ...invite, status: "no_answer" } : invite]),
+      );
+      this.#countRung();
+    };
+    const timer = setTimeout(ended, INVITE_RING_MS);
+    // (Someone rung again leaves the timer they had, which may go on for others.)
+    for (const id of ids) this.#inviteTimers.set(id, timer);
+    this.#countRung();
+  }
+
+  #countRung() {
+    const n = Object.values(this.invites).filter(rings).length;
+    if (n > RUNG_TILES) this.manyRung = true;
+    else if (!n) this.manyRung = false;
   }
 
   #setInvite(userId: string, invite: Invite | null) {
@@ -611,10 +789,11 @@ class CallStore {
     if (invite) next[userId] = invite;
     else {
       delete next[userId];
-      clearTimeout(this.#inviteTimers.get(userId));
+      // (Its timer may be shared with others rung at the same time: it goes on for them.)
       this.#inviteTimers.delete(userId);
     }
     this.invites = next;
+    this.#countRung();
   }
 
   // ── Raised hands and reactions (Element Call's events, so its users see them both ways) ──
@@ -663,6 +842,8 @@ class CallStore {
     }, 3000);
   }
 
+  /** The incoming call shows as a banner at the top instead of the full screen. */
+  ringSmall = $state(false);
   /** The incoming call keeps showing, without sound or vibration ("Silence"). */
   ringSilenced = $state(false);
   silenceRing() {
@@ -670,23 +851,31 @@ class CallStore {
     stopRinging();
   }
 
-  /** The ring ended without an answer here (timeout, caller hung up, answered elsewhere). */
+  /** Stop showing the incoming call (see `ringGone` for one that ended by itself). */
   stopRing() {
     clearTimeout(this.#ringEnd);
     stopRinging();
     this.incoming = null;
   }
 
-  async accept(room: RoomSummary) {
+  /** Answered with the app locked: the call screen can't be seen, so nothing would tell that the
+   * camera films. It stays off until turned on after unlocking. */
+  #behindLock() {
+    return appLock.locked || appLock.checking;
+  }
+
+  /** `withCamera` false: a video call answered without showing ourselves. */
+  async accept(room: RoomSummary, withCamera = true) {
     const video = this.incoming?.video ?? false;
     this.stopRing();
     // A voice channel joins like a tap on it (in place under the chat list on a computer).
-    await this.join(room, video, false, room.is_voice);
+    await this.join(room, video, false, room.is_voice, !withCamera || this.#behindLock());
   }
 
   async decline() {
     const ring = this.incoming;
     this.stopRing();
+    this.#showNextRing();
     if (ring) await declineCall(ring.room_id, ring.notification_id).catch(() => {});
   }
 
@@ -715,39 +904,94 @@ class CallStore {
     return this.roomId !== null;
   }
 
+  /** Start or join a call because the user asked (a chat's buttons, the Join bar, a voice
+   * channel): asks first when that ends another call. Answering a ring goes straight to `join`. */
+  async start(room: RoomSummary, video: boolean, ringing = true, inPlace = false) {
+    if (!(await this.mayLeaveFor(room))) return;
+    // A whole group about to ring: a big one asks first. (The chat list knows who's in the call.)
+    if (ringing && this.roomId !== room.id && !room.is_dm && !room.is_voice && !room.in_call.some((m) => m.user_id !== chatList.userId)) {
+      const members = await roomMembers(room.id).catch(() => []);
+      const n = members.filter((m) => m.user_id !== chatList.userId).length;
+      if (n > RING_ALL_ASKS) {
+        const answer = await confirm.ask({
+          title: tr("Ring all {n} people?", { n }),
+          text: tr("Everyone in {name} will hear it ring. Without ringing, they can still join from the chat.", { name: room.name }),
+          action: tr("Ring everyone"),
+          other: tr("Start without ringing"),
+        });
+        if (!answer) return;
+        ringing = answer === true;
+      }
+    }
+    await this.join(room, video, ringing, inPlace);
+  }
+
+  /** Whether the call we're in (if any) may end for one in `room`. Between voice channels it's
+   * a yes, like walking from one room to the next. */
+  async mayLeaveFor(room: { id: string; name: string; is_dm: boolean; is_voice: boolean; in_call: unknown[] }): Promise<boolean> {
+    if (!this.active || this.roomId === room.id || (this.isVoice && room.is_voice)) return true;
+    const { name } = room;
+    const joins = room.is_voice || room.in_call.length > 0;
+    return (
+      (await confirm.ask({
+        title: this.isDm ? tr("Leave the call with {name}?", { name: this.roomName }) : tr("Leave the call in {name}?", { name: this.roomName }),
+        text: room.is_dm
+          ? joins
+            ? tr("You'll join the call with {name} instead.", { name })
+            : tr("You'll call {name} instead.", { name })
+          : joins
+            ? tr("You'll join the call in {name} instead.", { name })
+            : tr("You'll start a call in {name} instead.", { name }),
+        action: joins ? tr("Leave and join") : tr("Leave and call"),
+      })) === true
+    );
+  }
+
+  /** Counts joins: one that was left (or replaced) while still connecting stops there. */
+  #joinCount = 0;
+  /** The call room's members have been asked for (`people` is filled). */
+  #peopleHere: Promise<void> = Promise.resolve();
+
   /** `ringing`: we start it (1:1 chats ring the other person; the core sends the ring).
-   * `inPlace`: voice channels on a computer connect without opening the call screen. */
-  async join(room: RoomSummary, video: boolean, ringing = true, inPlace = false) {
+   * `inPlace`: voice channels on a computer connect without opening the call screen.
+   * `cameraOff`: a video call all the same (sound on the loudspeaker), our camera not on yet. */
+  async join(room: RoomSummary, video: boolean, ringing = true, inPlace = false, cameraOff = false) {
+    const camera = video && !cameraOff;
     if (this.roomId === room.id) return void (this.minimized = false);
     if (this.incoming?.room_id === room.id) this.stopRing();
     await this.leave();
+    const joinId = ++this.#joinCount;
+    const stale = () => joinId !== this.#joinCount || this.roomId !== room.id;
     // A first guess for "Calling…" (the core says for sure once it joined: the chat list's
     // copy of who's in the call lags right after a call).
     this.calling = ringing && room.is_dm && room.in_call.length === 0;
-    if (this.calling) {
-      this.#noAnswer = setTimeout(() => {
-        if (this.calling && this.roomId === room.id) void this.leave().then(() => this.#tell(tr("No answer")));
-      }, NO_ANSWER_MS);
-    }
+    if (this.calling) this.#noAnswer = setTimeout(() => this.#nobodyAnswered(room.id), NO_ANSWER_MS);
     // Fetched while the call is being set up with the server, so it adds no wait.
     if (!this.native) void loadEngine().catch(() => {});
     this.roomId = room.id;
     this.roomName = room.name;
     this.isDm = room.is_dm;
+    this.isVoice = room.is_voice;
+    this.#joined = { room, video: camera };
+    // Someone else still ringing: down to the quiet banner.
+    if (this.incoming) {
+      this.silenceRing();
+      this.ringSmall = true;
+    } else this.#showNextRing();
     this.status = "connecting";
     this.error = null;
     this.minimized = inPlace && this.docked;
     this.micOn = !this.prefs.pushToTalk;
     this.deafened = false;
     this.talking = false;
-    this.camOn = video;
+    this.camOn = camera;
     this.screenOn = false;
     // Like phone apps: a call starts in the headset when one is connected, else on the
     // earpiece (voice channels and groups too), a video call on the loudspeaker.
     this.ringingDevices = [];
     this.people = [];
     if (isAndroid) void this.#autoRoute(video);
-    roomMembers(room.id)
+    this.#peopleHere = roomMembers(room.id)
       .then((list) => {
         this.#members = new Map(list.map((m) => [m.user_id, m]));
         if (this.roomId === room.id) this.people = list;
@@ -756,14 +1000,14 @@ class CallStore {
       .catch(() => {});
 
     try {
-      const { url, jwt, encrypted, rang } = await joinCall(room.id, video);
+      const { url, jwt, encrypted, rang, others_in_call } = await joinCall(room.id, video);
+      // A group rings when we start its call, not when we join one (asked of the server; once
+      // we're connected, who's there is known too).
+      this.#ringOnConnect = ringing && !room.is_dm && !room.is_voice && !others_in_call && !rang;
       if (ringing && rang !== this.calling) {
         this.calling = rang;
         clearTimeout(this.#noAnswer);
-        if (rang)
-          this.#noAnswer = setTimeout(() => {
-            if (this.calling && this.roomId === room.id) void this.leave().then(() => this.#tell(tr("No answer")));
-          }, NO_ANSWER_MS);
+        if (rang) this.#noAnswer = setTimeout(() => this.#nobodyAnswered(room.id), NO_ANSWER_MS);
       }
       if (this.native) {
         // Before awaiting: the first member snapshot comes while joining.
@@ -776,18 +1020,20 @@ class CallStore {
           } else if (event.kind === "connected") this.#connectedNow();
           else if (event.kind === "reconnecting") this.status = "reconnecting";
           else if (event.kind === "screen_ended") this.screenOn = false;
-          else if (this.#nativeIn) void this.leave();
+          else if (this.#nativeIn) this.#cutOff(event.reason);
         }, (key, jpeg) => nativeVideo.push(key, jpeg));
+        if (stale()) return;
         this.#connectedNow();
         for (const userId of this.prefs.muted) void nativeCallSetMutedForMe(userId, true).catch(() => {});
         for (const [userId, volume] of Object.entries(this.prefs.volumes)) void nativeCallSetVolume(userId, loudness(volume)).catch(() => {});
         void nativeCallSetSoundboardVolume(loudness(this.prefs.soundboardVolume)).catch(() => {});
+        void nativeCallSetMicGain(this.prefs.micVolume).catch(() => {});
         if (this.prefs.soundboardVolume < 0.01) void nativeCallSetSoundboardOff(true).catch(() => {});
-        if (video) await nativeCallSetCamera(true).catch((e) => this.#fail("camera", e));
+        if (camera) await nativeCallSetCamera(true).catch((e) => this.#fail("camera", e));
         this.#sync();
         return;
       }
-      const [{ Room, RoomEvent, ConnectionState, VideoPresets, ScreenSharePresets, VideoPreset }, { MatrixKeyProvider, e2eeWorker }] =
+      const [{ Room, RoomEvent, ConnectionState, DisconnectReason, VideoPresets, ScreenSharePresets, VideoPreset }, { MatrixKeyProvider, e2eeWorker }] =
         await loadEngine();
       const keys = new MatrixKeyProvider();
       const worker = await e2eeWorker();
@@ -841,11 +1087,13 @@ class CallStore {
           if (state === ConnectionState.Connected) this.#connectedNow();
           else if (state === ConnectionState.Reconnecting) this.status = "reconnecting";
         })
-        .on(RoomEvent.Disconnected, () => {
+        .on(RoomEvent.Disconnected, (reason) => {
           // Kicked or the connection is gone for good: clean up our membership too.
-          if (this.#lk === lk) void this.leave();
+          // (Not while still connecting: that failure is told below.)
+          if (this.#lk === lk && this.status !== "connecting") this.#cutOff(reason === undefined ? "" : DisconnectReason[reason]);
         });
       await lk.connect(url, jwt);
+      if (stale()) return void lk.disconnect();
       this.#connectedNow();
       // Before the microphone is published, so nothing goes out in clear.
       if (encrypted && worker) {
@@ -855,8 +1103,9 @@ class CallStore {
       // Push-to-talk starts silent (the mic is opened while talking).
       if (!this.prefs.pushToTalk) {
         await lk.localParticipant.setMicrophoneEnabled(true).catch((e) => this.#fail("microphone", e));
+        await this.#fixOneSidedMic();
       }
-      if (video) {
+      if (camera) {
         this.facing = "user";
         await lk.localParticipant.setCameraEnabled(true).catch((e) => this.#fail("camera", e));
         void this.#countCameras();
@@ -865,11 +1114,13 @@ class CallStore {
       this.#startMeter(lk);
       this.#sync();
     } catch (e) {
-      const message = String(e);
+      // Left (or gone to another call) while it was still connecting.
+      if (stale()) return;
+      console.warn("join call", e);
+      const again = this.#again(tr("Try again"), ringing || room.is_dm);
       await this.leave();
-      this.error = message;
       // The call view is gone by now: say why.
-      this.#tell(tr("Couldn't join the call: {value}", { value: message.replace(/^Error: /, "") }));
+      this.#tell(tr("Couldn't join the call: {value}", { value: friendlyError(e) }), again);
     }
   }
 
@@ -927,8 +1178,12 @@ class CallStore {
       this.#present = new Set(others.map((t) => t.id));
       this.#sharing = new Set(others.filter((t) => t.sharing).map((t) => t.id));
       this.#cue("join");
+      if (this.#ringOnConnect && !others.length) void this.ringAll();
+      this.#ringOnConnect = false;
     }
   }
+  /** We're starting a group's call: everyone rings once we're in it. */
+  #ringOnConnect = false;
 
   async leave() {
     clearTimeout(this.#noAnswer);
@@ -965,9 +1220,11 @@ class CallStore {
     this.hands = {};
     this.handUp = false;
     this.reactions = {};
-    for (const timer of this.#inviteTimers.values()) clearTimeout(timer);
+    for (const timer of new Set(this.#inviteTimers.values())) clearTimeout(timer);
     this.#inviteTimers.clear();
     this.invites = {};
+    this.manyRung = false;
+    this.met = false;
     this.people = [];
     const lk = this.#lk;
     this.#lk = null;
@@ -1005,7 +1262,8 @@ class CallStore {
   }
 
   async toggleMic() {
-    if (!this.#connected) return;
+    // Push to talk: the mic only opens while the talk button is held (it used to stay open).
+    if (!this.#connected || this.prefs.pushToTalk) return;
     // Unmuting while deafened undeafens too (as Discord does).
     if (this.deafened && !this.micOn) this.#setDeafened(false);
     this.#cue(this.micOn ? "mute" : "unmute");
@@ -1129,6 +1387,7 @@ class CallStore {
       const mic = this.#lk?.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
       if (mic) mic.stopOnMute = listen;
       await this.#lk?.localParticipant.setMicrophoneEnabled(on).catch((e) => this.#fail("microphone", e));
+      if (on) await this.#fixOneSidedMic();
     }
     if (listen && !this.micOn && this.audioNow) {
       this.#released = this.audioNow.id;
@@ -1196,6 +1455,7 @@ class CallStore {
     const before = this.prefs;
     this.prefs = { ...before, ...change };
     this.#savePrefs();
+    if (this.prefs.micVolume !== before.micVolume) this.#applyMicGain();
     if (this.#nativeIn) return void (await nativeCallSetSetup(this.#nativeSetup()).catch(() => {}));
     const lk = this.#lk;
     if (!lk) return;
@@ -1208,6 +1468,23 @@ class CallStore {
     await mic?.mediaStreamTrack
       .applyConstraints({ noiseSuppression: p.noiseSuppression, echoCancellation: p.echoCancellation, autoGainControl: p.autoGain })
       .catch(() => {});
+    if (p.micVolume !== before.micVolume) await this.#fixOneSidedMic();
+  }
+
+  /** "Microphone volume" for the webview's processed mic and, on Linux, the native engine. */
+  #applyMicGain() {
+    setMicGain(this.prefs.micVolume);
+    if (this.native) void nativeCallSetMicGain(this.prefs.micVolume).catch(() => {});
+  }
+
+  /** Computers: a mic on one side of a stereo input goes out on both, at full level, and the
+   *  "Microphone volume" (oneSidedMic.ts). Phones only need it for a volume other than 100 %. */
+  async #fixOneSidedMic() {
+    setMicGain(this.prefs.micVolume);
+    if (PHONE && this.prefs.micVolume === 1) return;
+    const mic = this.#lk?.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
+    if (!mic || mic.getProcessor()) return;
+    await mic.setProcessor(oneSidedMic()).catch((e) => console.warn("one-sided mic", e));
   }
 
   volumeOf(userId: string) {
@@ -1648,7 +1925,7 @@ class CallStore {
     if (!this.screenOn) return;
     const q = this.#screenQ(quality);
     if (this.#win) void winScreenQuality(q).catch((e) => console.warn("screen quality", e));
-    if (this.#nativeIn) return void (await nativeCallScreenQuality(q).catch((e) => this.#fail("screen sharing", e)));
+    if (this.#nativeIn) return void (await nativeCallScreenQuality(q).catch((e) => this.#fail("screen", e)));
     const track = this.#lk?.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.videoTrack as LocalVideoTrack | undefined;
     if (!track) return;
     const fluid = q.fluid;
@@ -1680,7 +1957,7 @@ class CallStore {
       this.screenSound = null;
       if (!this.screenOn) {
         this.screenPending = false;
-        return void (await nativeCallSetScreen(false).catch((e) => this.#fail("screen sharing", e)));
+        return void (await nativeCallSetScreen(false).catch((e) => this.#fail("screen", e)));
       }
       void nativeCallScreenPreview(this.showMyScreen).catch(() => {});
       this.screenPending = true;
@@ -1693,7 +1970,7 @@ class CallStore {
         void this.refreshScreenSound();
       } catch (e) {
         if (String(e).includes("cancelled")) this.screenOn = false;
-        else this.#fail("screen sharing", e);
+        else this.#fail("screen", e);
       } finally {
         this.screenPending = false;
       }
@@ -1726,7 +2003,7 @@ class CallStore {
           ...this.#screenCodecOptions(),
         },
       )
-      .catch((e) => this.#fail("screen sharing", e));
+      .catch((e) => this.#fail("screen", e));
     this.#sync();
   }
 
@@ -1753,7 +2030,7 @@ class CallStore {
   }
 
   async #startWinShare(q: (typeof SCREEN_QUALITY)[ScreenQuality]) {
-    const sources = await winScreenSources().catch((e) => (this.#fail("screen sharing", e), null));
+    const sources = await winScreenSources().catch((e) => (this.#fail("screen", e), null));
     if (!sources) return;
     const source = await new Promise<WinSource | null>((pick) => (this.screenPicker = { sources, pick }));
     this.screenPicker = null;
@@ -1796,7 +2073,7 @@ class CallStore {
       this.#winTracks = [video.track, audio.track].filter((t): t is LocalTrack => !!t);
     } catch (e) {
       await this.#stopWinShare();
-      this.#fail("screen sharing", e);
+      this.#fail("screen", e);
     } finally {
       this.screenStarting = false;
       this.#sync();
@@ -1832,18 +2109,15 @@ class CallStore {
     this.#sync();
   }
 
-  #fail(what: string, e: unknown) {
+  #fail(what: CallDevice, e: unknown) {
     if (what === "microphone") this.micOn = false;
     if (what === "camera") this.camOn = false;
-    if (what === "screen sharing") this.screenOn = false;
+    if (what === "screen") this.screenOn = false;
     const name = (e as { name?: string } | null)?.name;
     // Closing the screen picker without choosing anything isn't an error.
-    if (what === "screen sharing" && (name === "NotAllowedError" || name === "AbortError")) return;
-    this.#showError(
-      name === "NotAllowedError"
-        ? tr("AlwyChat isn't allowed to use the {what}", { what: what })
-        : tr("Couldn't start the {what}: {e}", { what: what, e: e }),
-    );
+    if (what === "screen" && (name === "NotAllowedError" || name === "AbortError")) return;
+    console.warn(what, e);
+    this.#showError(deviceError(what, e));
   }
 
   /** A problem with the call's devices: shown for a moment, it doesn't stay for the whole call. */
@@ -2023,8 +2297,9 @@ class CallStore {
   /** Sounds for people coming and going, and for a screen share starting. */
   #heard() {
     for (const t of this.tiles) if (!t.isMe && this.invites[t.userId]) this.#setInvite(t.userId, null);
-    if (this.#present === null) return;
     const others = this.tiles.filter((t) => !t.isMe);
+    if (others.length) this.met = true;
+    if (this.#present === null) return;
     const now = new Set(others.map((t) => t.id));
     const sharing = new Set(others.filter((t) => t.sharing).map((t) => t.id));
     // A share that ended takes our "not watching" / "no sound" choice with it.

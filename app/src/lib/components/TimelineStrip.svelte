@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tr } from "$lib/i18n/index.svelte";
+  import { locale, tr } from "$lib/i18n/index.svelte";
   import X from "@lucide/svelte/icons/x";
   import { tick } from "svelte";
   import { fly } from "svelte/transition";
@@ -114,7 +114,7 @@
   /** Year-month-day, then the weekday: "2026-03-13 · Fri". */
   const dateLabel = (t: number) => {
     const d = new Date(t);
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} · ${d.toLocaleDateString([], { weekday: "short" })}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} · ${d.toLocaleDateString(locale, { weekday: "short" })}`;
   };
   /** "2026-03" under the first day of each month (and under today). */
   const monthMark = (d: Day, i: number) => {

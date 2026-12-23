@@ -1,5 +1,5 @@
 // Full-screen message effects on a throwaway canvas (Element-compatible names, see
-// crates/alwy-core/src/effects.rs). One at a time; nothing runs between effects.
+// crates/alwy-core/src/effects.rs). One at a time, one more can wait; nothing runs between effects.
 
 import type { Effect } from "$lib/backend";
 
@@ -24,6 +24,8 @@ type Spec = {
   start: (w: number, h: number) => Particle[];
   perSecond?: number;
   spawn?: (w: number, h: number) => Particle[];
+  /** Steers a particle (seconds since the start, window width) before it moves. */
+  steer?: (p: Particle, elapsed: number, w: number) => void;
   draw: (ctx: CanvasRenderingContext2D, p: Particle) => void;
 };
 
@@ -108,11 +110,12 @@ const SPECS: Record<Effect, Spec> = {
     gravity: 0,
     start: () => [],
     perSecond: 28,
-    spawn: (w) => [{
+    spawn: (w, h) => [{
       x: rand(0, w),
       y: -10,
       vx: rand(-15, 15),
-      vy: rand(40, 90),
+      // Down to the ground, however tall the window.
+      vy: rand(h / 3.6, h / 2.2),
       size: rand(2, 5),
       color: isLight() ? "#9cc3ec" : "#ffffff",
       spin: rand(1, 3),
@@ -155,12 +158,13 @@ const SPECS: Record<Effect, Spec> = {
   space_invaders: {
     duration: 5,
     gravity: 0,
-    start: (w) =>
+    // Two rows with room to swing on each side, crossing the whole height.
+    start: (w, h) =>
       Array.from({ length: 22 }, (_, i) => ({
-        x: ((i % 11) + 0.5) * (w / 11),
-        y: -40 - Math.floor(i / 11) * 60,
-        vx: 40,
-        vy: 70,
+        x: w * (0.14 + (i % 11) * 0.072),
+        y: -30 - Math.floor(i / 11) * 60,
+        vx: 0,
+        vy: (h + 150) / 4.6,
         size: 28,
         color: "",
         spin: 0,
@@ -168,6 +172,8 @@ const SPECS: Record<Effect, Spec> = {
         life: 5,
         glyph: "👾",
       })),
+    // Left and right, all together.
+    steer: (p, elapsed, w) => (p.vx = Math.cos(elapsed * 2.6) * w * 0.24),
     draw: (ctx, p) => {
       ctx.font = `${p.size}px system-ui`;
       ctx.textAlign = "center";
@@ -176,12 +182,31 @@ const SPECS: Record<Effect, Spec> = {
   },
 };
 
-let running = false;
+/** Takes the running effect off the screen. */
+let stop: (() => void) | null = null;
+/** Arrived while another one was running. */
+let waiting: Effect | null = null;
+const played = new Set<string>();
 
-export function playEffect(effect: Effect) {
+/** Play a message's effect unless it already did (`ids`: every name the message goes by, as a
+ * sent one changes from its local ID to the server's). */
+export function playOnce(effect: Effect, ids: string[]) {
+  const known = ids.some((id) => played.has(id));
+  for (const id of ids) played.add(id);
+  if (known) return;
+  if (stop) waiting = effect;
+  else playEffect(effect);
+}
+
+/** The chat was left: its effects don't follow into the next one. */
+export function stopEffects() {
+  waiting = null;
+  stop?.();
+}
+
+function playEffect(effect: Effect) {
   const spec = SPECS[effect];
-  if (!spec || running || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  running = true;
+  if (!spec || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
   const canvas = document.createElement("canvas");
   canvas.style.cssText = "position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:90";
@@ -197,6 +222,12 @@ export function playEffect(effect: Effect) {
   let elapsed = 0;
   let spawnDebt = 0;
   let last = performance.now();
+  let request = 0;
+  stop = () => {
+    cancelAnimationFrame(request);
+    canvas.remove();
+    stop = null;
+  };
 
   function frame(now: number) {
     const dt = Math.min((now - last) / 1000, 0.05);
@@ -215,6 +246,7 @@ export function playEffect(effect: Effect) {
         particles.splice(i, 1);
         continue;
       }
+      spec.steer?.(p, elapsed, w);
       p.vy += spec.gravity * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
@@ -226,12 +258,15 @@ export function playEffect(effect: Effect) {
       spec.draw(ctx, p);
       ctx.restore();
     }
-    if (elapsed < spec.duration + 1 && (particles.length || elapsed < spec.duration)) {
-      requestAnimationFrame(frame);
-    } else {
-      canvas.remove();
-      running = false;
+    // Until the last flake has landed (their own `life` bounds it).
+    if (particles.length || elapsed < spec.duration) {
+      request = requestAnimationFrame(frame);
+      return;
     }
+    stop?.();
+    const next = waiting;
+    waiting = null;
+    if (next) playEffect(next);
   }
-  requestAnimationFrame(frame);
+  request = requestAnimationFrame(frame);
 }

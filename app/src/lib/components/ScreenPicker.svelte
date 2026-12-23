@@ -4,6 +4,7 @@
   import { tr } from "$lib/i18n/index.svelte";
   import { call } from "$lib/stores/call.svelte";
   import { onBack } from "$lib/back.svelte";
+  import { focusTrap } from "$lib/focusTrap";
   import { fade, fly } from "svelte/transition";
   import Monitor from "@lucide/svelte/icons/monitor";
   import AppWindow from "@lucide/svelte/icons/app-window";
@@ -24,11 +25,9 @@
   $effect(() => onBack(() => pick(null)));
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && pick(null)} />
-
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="backdrop" transition:fade={{ duration: 120 }} onclick={() => pick(null)}>
-  <div class="sheet" role="dialog" tabindex="-1" aria-label={tr("Share your screen")} transition:fly={{ y: 16, duration: 160 }} onclick={(e) => e.stopPropagation()}>
+<div class="backdrop" class:always-dark={!call.minimized} transition:fade={{ duration: 120 }} onclick={() => pick(null)}>
+  <div class="sheet" role="dialog" tabindex="-1" aria-label={tr("Share your screen")} use:focusTrap transition:fly={{ y: 16, duration: 160 }} onclick={(e) => e.stopPropagation()}>
     <header>
       <strong>{tr("Share your screen")}</strong>
       <button class="close" onclick={() => pick(null)} aria-label={tr("Cancel")}><X size={20} /></button>
@@ -70,7 +69,8 @@
     z-index: 120;
     display: grid;
     place-items: center;
-    padding: 16px;
+    /* In a small window the sheet reaches the corners: below the window buttons (~40 px high). */
+    padding: calc(16px + min(var(--window-controls), 28px)) 16px 16px;
     background: rgb(0 0 0 / 0.55);
   }
   .sheet {
@@ -78,6 +78,7 @@
     flex-direction: column;
     width: min(760px, 100%);
     max-height: min(640px, 100%);
+    border: 1px solid var(--border);
     border-radius: 20px;
     background: var(--surface);
     color: var(--text);
@@ -146,7 +147,7 @@
   }
   .source:hover,
   .source:focus-visible {
-    border-color: var(--accent);
+    border-color: var(--accent-a);
     outline: none;
   }
   .source:active {
@@ -159,8 +160,8 @@
     margin-bottom: 4px;
     place-items: center;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: var(--accent);
+    background: color-mix(in srgb, var(--accent-a) 22%, transparent);
+    color: color-mix(in srgb, var(--accent-a) 65%, var(--text));
   }
   .source strong {
     display: -webkit-box;

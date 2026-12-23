@@ -18,13 +18,14 @@
    * the list isn't visible. */
   let { inChat = false }: { inChat?: boolean } = $props();
   const compact = $derived(!call.docked);
+  const deafenHint = $derived(call.deafened ? tr("Undeafen") : tr("Deafen (you hear nobody, nobody hears you)"));
   const statusText = $derived(
     call.status === "connecting"
       ? tr("Connecting…")
       : call.status === "reconnecting"
         ? tr("Reconnecting…")
-        : call.calling
-          ? call.ringingDevices.length
+        : call.ringingOut && call.alone
+          ? call.ringingOut === "ringing"
             ? tr("Ringing…")
             : tr("Calling…")
           : call.duration
@@ -35,17 +36,38 @@
   const canRing = $derived(!!call.roomId && !call.isDm);
 </script>
 
+{#snippet talkButton(size: number)}
+  <!-- Push to talk: open only while held, like the call screen's button. -->
+  <button
+    class="icon talk"
+    class:on={call.talking}
+    disabled={call.deafened}
+    onpointerdown={(e) => (e.currentTarget.setPointerCapture(e.pointerId), call.talk(true))}
+    onpointerup={() => call.talk(false)}
+    onpointercancel={() => call.talk(false)}
+    oncontextmenu={(e) => e.preventDefault()}
+    aria-label={tr("Hold to talk")}
+    title={tr("Hold to talk")}
+  >
+    {#if call.talking}<Mic {size} />{:else}<MicOff {size} />{/if}
+  </button>
+{/snippet}
+
 {#if call.active && call.minimized && (!inChat || compact)}
-  <section class="dock" class:compact aria-label={call.roomName} transition:slide={{ duration: 160 }}>
+  <section class="dock" class:compact class:in-chat={inChat} aria-label={call.roomName} transition:slide={{ duration: 160 }}>
     <div class="top">
       <button class="info" onclick={() => (call.minimized = false)} title={tr("Open the call")}>
         <strong class="status" class:waiting={call.status !== "connected"}>{statusText}</strong>
         <span>{call.roomName}</span>
       </button>
       {#if compact}
-        <button class="icon" class:off={!call.micOn} onclick={() => call.toggleMic()} aria-pressed={!call.micOn} aria-label={call.micOn ? tr("Mute") : tr("Unmute")}>
-          {#if call.micOn}<Mic size={20} />{:else}<MicOff size={20} />{/if}
-        </button>
+        {#if call.prefs.pushToTalk}
+          {@render talkButton(20)}
+        {:else}
+          <button class="icon" class:off={!call.micOn} onclick={() => call.toggleMic()} aria-pressed={!call.micOn} aria-label={call.micOn ? tr("Mute") : tr("Unmute")}>
+            {#if call.micOn}<Mic size={20} />{:else}<MicOff size={20} />{/if}
+          </button>
+        {/if}
         <button class="icon" class:off={call.deafened} onclick={() => call.toggleDeafen()} aria-pressed={call.deafened} aria-label={call.deafened ? tr("Undeafen") : tr("Deafen")}>
           {#if call.deafened}<HeadphoneOff size={20} />{:else}<Headphones size={20} />{/if}
         </button>
@@ -56,10 +78,14 @@
     </div>
     {#if call.error}<p class="error" title={call.error}>{call.error}</p>{/if}
     {#if !compact}<div class="row">
-      <button class:off={!call.micOn} onclick={() => call.toggleMic()} aria-pressed={!call.micOn} aria-label={call.micOn ? tr("Mute") : tr("Unmute")} title={call.micOn ? tr("Mute") : tr("Unmute")}>
-        {#if call.micOn}<Mic size={19} />{:else}<MicOff size={19} />{/if}
-      </button>
-      <button class:off={call.deafened} onclick={() => call.toggleDeafen()} aria-pressed={call.deafened} aria-label={call.deafened ? tr("Undeafen") : tr("Deafen")} title={call.deafened ? tr("Undeafen") : tr("Deafen")}>
+      {#if call.prefs.pushToTalk}
+        {@render talkButton(19)}
+      {:else}
+        <button class:off={!call.micOn} onclick={() => call.toggleMic()} aria-pressed={!call.micOn} aria-label={call.micOn ? tr("Mute") : tr("Unmute")} title={call.micOn ? tr("Mute") : tr("Unmute")}>
+          {#if call.micOn}<Mic size={19} />{:else}<MicOff size={19} />{/if}
+        </button>
+      {/if}
+      <button class:off={call.deafened} onclick={() => call.toggleDeafen()} aria-pressed={call.deafened} aria-label={call.deafened ? tr("Undeafen") : tr("Deafen")} title={deafenHint}>
         {#if call.deafened}<HeadphoneOff size={19} />{:else}<Headphones size={19} />{/if}
       </button>
       <button class:on={call.camOn} onclick={() => call.toggleCamera()} aria-pressed={call.camOn} aria-label={call.camOn ? tr("Turn camera off") : tr("Turn camera on")} title={call.camOn ? tr("Turn camera off") : tr("Turn camera on")}>
@@ -77,13 +103,27 @@
 
 <style>
   .dock {
+    --live: #31d158;
     flex: none;
     padding: 8px 10px 10px;
     border-top: 1px solid var(--border);
     background: var(--surface-2);
   }
+  /* The bright green can't be read on light grey (a themed chat stays dark). */
+  :global(:root[data-theme="light"]) .dock {
+    --live: #146c2e;
+  }
+  :global(.chat-pane.scenic) .dock {
+    --live: #31d158;
+  }
   .compact {
     padding: 6px 8px;
+  }
+  /* The list and its own bar are beside the chat from here (ChatsScreen's two panes). */
+  @media (min-width: 721px) {
+    .in-chat {
+      display: none;
+    }
   }
   .compact .icon {
     width: 40px;
@@ -120,7 +160,7 @@
     background: var(--surface-hover);
   }
   strong {
-    color: #31d158;
+    color: var(--live);
     font-size: 0.85rem;
   }
   strong.waiting {
@@ -153,6 +193,19 @@
   .icon:hover {
     background: var(--surface-hover);
     color: var(--text);
+  }
+  .icon.talk {
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .icon.talk.on,
+  .icon.talk.on:hover {
+    background: #31d158;
+    color: #fff;
+  }
+  .icon.talk:disabled {
+    opacity: 0.4;
   }
   .icon.leave:hover {
     background: var(--danger);

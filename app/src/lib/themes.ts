@@ -1,4 +1,4 @@
-import { tr } from "$lib/i18n/index.svelte";
+import { tr, trc } from "$lib/i18n/index.svelte";
 // Chat themes (Messenger-style): the gradient flowing across your bubbles, the accents, a
 // matching emoji and, for most, an illustrated background (see ChatScene.svelte). Chosen per
 // chat and shared with its members through `com.alwy.chat.room.theme` ({ preset: id, wallpaper? }),
@@ -23,7 +23,7 @@ export interface Theme {
 export const THEMES: Theme[] = [
   { id: "alwy", name: "AlwyChat", a: "#7b5cff", b: "#ff5c8a", emoji: "❤️" },
   { id: "ocean", name: tr("Ocean"), a: "#16d4e8", b: "#1a5cf0", emoji: "🐳", scene: "ocean", incoming: "rgb(16 42 92 / 0.82)" },
-  { id: "space", name: "Space", a: "#a35cff", b: "#4b3cf0", emoji: "🚀", scene: "space", incoming: "rgb(34 26 72 / 0.82)" },
+  { id: "space", name: trc("theme", "Space"), a: "#a35cff", b: "#4b3cf0", emoji: "🚀", scene: "space", incoming: "rgb(34 26 72 / 0.82)" },
   { id: "aurora", name: tr("Aurora"), a: "#3ee6a8", b: "#2a8cf0", emoji: "🌌", scene: "aurora", incoming: "rgb(14 40 54 / 0.82)" },
   { id: "sakura", name: tr("Sakura"), a: "#ff8fb8", b: "#d94c8a", emoji: "🌸", scene: "sakura", incoming: "rgb(74 34 64 / 0.8)" },
   { id: "forest", name: tr("Forest"), a: "#4cc27a", b: "#0f7a55", emoji: "🌲", scene: "forest", incoming: "rgb(18 46 36 / 0.84)" },
@@ -36,6 +36,26 @@ export const THEMES: Theme[] = [
   { id: "mint", name: tr("Mint"), a: "#2dd4bf", b: "#0d9488", emoji: "🍃" },
   { id: "cherry", name: tr("Cherry"), a: "#ff4d6d", b: "#b3123c", emoji: "🍒" },
 ];
+
+/** Relative luminance of "#rrggbb" (WCAG). */
+function luminance(hex: string) {
+  const [r, g, b] = [1, 3, 5].map((i) => {
+    const v = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** The lightest ends (mint, aqua, gold) a touch deeper under the white text; the others as they
+ * are. Only for bubbles: the theme's pictures, buttons and icons keep the pure colour. */
+function deeper(hex: string) {
+  const light = luminance(hex);
+  if (light < 0.3) return hex;
+  return `color-mix(in srgb, ${hex} ${Math.round(100 - Math.min(16, (light - 0.3) * 50))}%, black)`;
+}
+
+/** Your bubbles' gradient, top to bottom of the screen. */
+export const bubbleGradient = (t: Theme) => `linear-gradient(to bottom, ${deeper(t.a)}, ${deeper(t.b)})`;
 
 export const DEFAULT_THEME = THEMES[0];
 

@@ -36,8 +36,10 @@ class Clock {
     }
   }
 
+  // Once: asked for every time shown, and building a format each time was slow.
+  #locale12 = localeIs12h();
   get system12(): boolean {
-    return this.#system12 ?? localeIs12h();
+    return this.#system12 ?? this.#locale12;
   }
 
   get hour12(): boolean {

@@ -6,7 +6,12 @@
   import Pencil from "@lucide/svelte/icons/pencil";
   import { setCountdowns, type Countdown } from "$lib/backend";
   import { chat } from "$lib/stores/chat.svelte";
-  import { describe } from "$lib/countdown";
+  import { describe, today } from "$lib/countdown";
+  import { locale } from "$lib/i18n/index.svelte";
+  import { friendlyError } from "$lib/errors";
+  import { firstEmoji } from "$lib/firstEmoji";
+  import { confirm } from "$lib/stores/confirm.svelte";
+  import EmojiPicker from "./EmojiPicker.svelte";
   import Page from "./Page.svelte";
 
   let { roomId, onClose }: { roomId: string; onClose: () => void } = $props();
@@ -19,8 +24,29 @@
 
   const SUGGESTED = ["💞", "🎂", "💍", "✈️", "🎄", "🏖️", "🎓", "🏠", "⏳"];
 
+  /** The full emoji picker, in the form. */
+  let anyEmoji = $state(false);
+
+  /** The local day (toISOString is UTC: yesterday just after midnight here). */
+  function localToday() {
+    const { y, m, d } = today();
+    return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+
+  async function remove(c: Countdown) {
+    const yes = await confirm.ask({
+      title: tr("Remove “{title}”?", { title: c.title }),
+      text: tr("The date disappears for everyone in this chat."),
+      action: tr("Remove"),
+      danger: true,
+    });
+    // From the list as it is now: someone may have added a date meanwhile.
+    if (yes === true) void save(items.filter((x) => x.id !== c.id));
+  }
+
   function startNew(kind: "until" | "since") {
-    editing = { id: crypto.randomUUID(), title: "", date: new Date().toISOString().slice(0, 10), kind, emoji: kind === "since" ? "💞" : "⏳", yearly: kind === "since" };
+    anyEmoji = false;
+    editing = { id: crypto.randomUUID(), title: "", date: localToday(), kind, emoji: kind === "since" ? "💞" : "⏳", yearly: kind === "since" };
   }
 
   async function save(next: Countdown[]) {
@@ -34,7 +60,7 @@
       editing = null;
     } catch (e) {
       chat.style = previous;
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = false;
     }
@@ -42,14 +68,14 @@
 
   function submit() {
     if (!editing || !editing.title.trim() || !editing.date) return;
-    const item = { ...editing, title: editing.title.trim() };
+    const item = { ...editing, title: editing.title.trim(), emoji: firstEmoji(editing.emoji ?? "") };
     const exists = items.some((c) => c.id === item.id);
     void save(exists ? items.map((c) => (c.id === item.id ? item : c)) : [...items, item]);
   }
 </script>
 
 <Page title={tr("Dates & countdowns")} {onClose}>
-  <p class="m-hint">{tr("Shown at the top of the chat for everyone in it: a countdown to a date, or the days since one (\"days together\").")}</p>
+  <p class="m-hint">{tr("Shown at the top of the chat for everyone in it: a countdown to a date, or the days since one (“days together”).")}</p>
 
   {#if editing}
     <div class="form">
@@ -69,13 +95,23 @@
         <span>{tr("Emoji")}</span>
         <div class="emojis">
           {#each SUGGESTED as e (e)}<button class:on={editing.emoji === e} onclick={() => (editing!.emoji = e)}>{e}</button>{/each}
-          <input class="m-input own" bind:value={editing.emoji} maxlength="8" aria-label={tr("Other emoji")} />
+          {#if editing.emoji && !SUGGESTED.includes(editing.emoji)}<button class="on" onclick={() => (anyEmoji = !anyEmoji)}>{editing.emoji}</button>{/if}
+          <button class="more" aria-expanded={anyEmoji} aria-label={tr("Other emoji")} title={tr("Other emoji")} onclick={() => (anyEmoji = !anyEmoji)}><Plus size={18} /></button>
         </div>
+        {#if anyEmoji}<div class="any"><EmojiPicker onPick={(e) => ((editing!.emoji = e), (anyEmoji = false))} /></div>{/if}
       </div>
       <label class="check"><input type="checkbox" bind:checked={editing.yearly} />{editing.kind === "until" ? tr("Every year (birthday, anniversary)") : tr("Celebrate it every year")}</label>
-      {#if editing.title.trim() && editing.date}<p class="preview">{describe(editing).emoji} {describe(editing).text}</p>{/if}
+      {#if editing.title.trim() && editing.date}
+        {@const v = describe(editing)}
+        <p class="preview">{v.emoji} {v.title} · {v.when}</p>
+      {/if}
+      {#if editing.date && editing.kind === "until" && !editing.yearly && describe(editing).daysUntil < 0}
+        <p class="preview">
+          {tr("This date is already over. To count the days since it, choose “Days since a date”.")}
+        </p>
+      {/if}
       <div class="buttons">
-        <button class="m-btn" onclick={() => (editing = null)}>{tr("Cancel")}</button>
+        <button class="m-btn plain" onclick={() => (editing = null)}>{tr("Cancel")}</button>
         <button class="m-btn primary" disabled={busy || !editing.title.trim() || !editing.date} onclick={submit}>{busy ? tr("Saving…") : tr("Save")}</button>
       </div>
     </div>
@@ -94,10 +130,10 @@
       {@const v = describe(c)}
       <li>
         <span class="emoji">{v.emoji}</span>
-        <span class="text"><strong>{v.text}</strong><small>{new Date(c.date + "T12:00").toLocaleDateString()}{c.yearly ? ` · ${tr("every year")}` : ""}</small></span>
+        <span class="text"><strong>{v.title} · {v.when}</strong><small>{new Date(c.date + "T12:00").toLocaleDateString(locale)}{c.yearly ? ` · ${tr("every year")}` : ""}</small></span>
         {#if canEdit}
-          <button class="icon" onclick={() => (editing = { ...c })} aria-label={tr("Edit")}><Pencil size={16} /></button>
-          <button class="icon" onclick={() => save(items.filter((x) => x.id !== c.id))} aria-label={tr("Remove")}><Trash2 size={16} /></button>
+          <button class="icon" onclick={() => ((anyEmoji = false), (editing = { ...c }))} aria-label={tr("Edit")} title={tr("Edit")}><Pencil size={16} /></button>
+          <button class="icon" onclick={() => remove(c)} aria-label={tr("Remove")} title={tr("Remove")}><Trash2 size={16} /></button>
         {/if}
       </li>
     {/each}
@@ -142,8 +178,20 @@
     padding: 4px 8px;
     font-size: 1.15rem;
   }
-  .emojis .own {
-    width: 70px;
+  .emojis .more {
+    display: grid;
+    place-items: center;
+    min-width: 40px;
+    padding: 7px 8px;
+  }
+  .any {
+    overflow: hidden;
+    margin-top: 6px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .form .plain {
+    background: var(--surface-hover);
   }
   .field {
     display: grid;
@@ -203,8 +251,9 @@
   .icon {
     display: grid;
     place-items: center;
-    width: 34px;
-    height: 34px;
+    flex: none;
+    width: 40px;
+    height: 40px;
     border: 0;
     border-radius: 50%;
     background: none;

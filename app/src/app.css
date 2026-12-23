@@ -16,7 +16,19 @@
   --accent-a: #7b5cff;
   --accent-b: #ff5c8a;
   --accent: linear-gradient(135deg, var(--accent-a), var(--accent-b));
+  /* The same with a deeper pink end, under small white text (counts, the active filter). */
+  --accent-deep: linear-gradient(135deg, var(--accent-a), #dc3d76);
   --danger: #ff6b6b;
+  /* Good news and "careful", as text or icons. */
+  --ok: #31d158;
+  --warning: #ffb020;
+  /* The track of a switch that's off. */
+  --switch-off: #6b7280;
+  /* As small text: "Online", and links in the second accent. */
+  --online: #31d158;
+  --accent-text-keep: 100%;
+  --accent-a-text: color-mix(in srgb, var(--accent-a) var(--accent-text-keep), black);
+  --accent-b-text: color-mix(in srgb, var(--accent-b) var(--accent-text-keep), black);
   --radius: 14px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   color-scheme: dark;
@@ -29,8 +41,14 @@
   --surface-hover: #e3e6ec;
   --border: #dadee6;
   --text: #14161c;
-  --muted: #697083;
-  --danger: #d93a3a;
+  --muted: #5f6678;
+  --danger: #c92c2c;
+  /* The bright green and pink can't be read on white. */
+  --online: #16803a;
+  --accent-text-keep: 72%;
+  --ok: #1a7f37;
+  --warning: #8a5a00;
+  --switch-off: #8a90a0;
   color-scheme: light;
 }
 
@@ -161,6 +179,12 @@ input {
   border-radius: 8px;
 }
 
+/* Where the keyboard is. Fields that draw their own ring turn it off (`outline: none`). */
+:focus-visible {
+  outline: 2px solid var(--accent-a);
+  outline-offset: 2px;
+}
+
 /* Phones scroll by touch: no scrollbars (the timeline's sat at the screen edge). */
 @media (hover: none) {
   * {
@@ -185,7 +209,7 @@ input[type="checkbox"][role="switch"] {
   height: 26px;
   margin: 0;
   border-radius: 999px;
-  background: var(--surface-hover);
+  background: var(--switch-off);
   cursor: pointer;
   transition: background 0.2s var(--ease);
 }
@@ -239,6 +263,13 @@ label.m-row:hover {
 button.m-row.active {
   background: var(--surface-hover);
 }
+.m-input:focus-visible {
+  outline-offset: -1px;
+}
+/* Rows go edge to edge: inside, or the list would cut it off. */
+.m-row:focus-visible {
+  outline-offset: -2px;
+}
 .m-row > .m-icon {
   display: grid;
   flex: none;
@@ -253,12 +284,26 @@ button.m-row.active {
   gap: 2px;
   min-width: 0;
 }
+/* Names wrap, they're never cut: "Qui peut …" tells nobody what the setting is. */
 .m-row > .m-text > strong,
 .m-row > .m-text > span {
-  overflow: hidden;
   font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.m-row > .m-text > small {
+  overflow-wrap: anywhere;
+}
+/* A name with a menu: the menu goes under it when there's no room for both. */
+.m-row:has(> .m-select) {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.m-row:has(> .m-select) > .m-text {
+  flex: 1 1 7rem;
+}
+.m-row > .m-select {
+  max-width: 100%;
+  margin-left: auto;
 }
 .m-row small,
 .m-hint {
@@ -315,12 +360,20 @@ textarea.m-input {
   font-weight: 600;
   cursor: pointer;
 }
+/* Easy to hit with a finger. */
+@media (pointer: coarse) {
+  .m-select,
+  .m-seg > button {
+    min-height: 40px;
+  }
+}
 .m-btn.plain {
   background: var(--surface-2);
   color: var(--text);
 }
 .m-btn.danger {
-  background: var(--danger);
+  /* Not --danger: in the dark theme it's light, for text (white on it was hard to read). */
+  background: #d93a3a;
 }
 .m-btn:disabled {
   opacity: 0.45;
@@ -336,6 +389,7 @@ textarea.m-input {
 }
 .m-seg {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 4px;
   border-radius: 12px;
@@ -343,6 +397,8 @@ textarea.m-input {
 }
 .m-seg > button {
   flex: 1;
+  /* Equal parts, but never narrower than their word: they go to a second line instead. */
+  min-width: fit-content;
   padding: 8px 6px;
   border: none;
   border-radius: 9px;
@@ -379,6 +435,23 @@ textarea.m-input {
   font: inherit;
   font-size: 0.9rem;
   cursor: pointer;
+}
+
+/* The call screen, its menus and someone calling keep the dark colours in the light theme (like
+   phone and video apps: videos, and white text over them, sit on dark). */
+:root[data-theme="light"] .always-dark {
+  --bg: #0e1014;
+  --surface: #15181f;
+  --surface-2: #1c2029;
+  --surface-hover: #20242e;
+  --border: #242936;
+  --text: #eceef3;
+  --muted: #8b91a1;
+  --danger: #ff6b6b;
+  color-scheme: dark;
+}
+.always-dark {
+  color: var(--text);
 }
 
 /* A call in full screen hides the window buttons (TitleBar): nothing to keep clear of. */

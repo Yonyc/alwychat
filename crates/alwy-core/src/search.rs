@@ -134,7 +134,7 @@ enum Change {
 }
 
 /// Strip the legacy reply fallback (`> <@user> quoted…` lines then a blank line).
-fn strip_reply_fallback(body: &str) -> &str {
+pub(crate) fn strip_reply_fallback(body: &str) -> &str {
     if !body.starts_with("> ") {
         return body;
     }
@@ -144,8 +144,12 @@ fn strip_reply_fallback(body: &str) -> &str {
     }
 }
 
-/// Searchable text and kind of an `m.room.message` content.
+/// Searchable text and kind of an `m.room.message` content. Nothing for a view-once photo or
+/// video: it would stay among the shared media, to open and save at will.
 fn describe(content: &Value) -> Option<(&'static str, String, bool, Option<Value>)> {
+    if crate::view_once::is_view_once(content) {
+        return None;
+    }
     let body = content.get("body")?.as_str()?;
     let msgtype = content.get("msgtype")?.as_str()?;
     let media_text = || {
@@ -315,7 +319,79 @@ struct Row {
     media: Option<String>,
 }
 
+/// Older versions indexed view-once photos and videos like any other: take them out, once.
+fn forget_view_once(db: &Connection) -> Result<()> {
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql)?;
+    if version >= 1 {
+        return Ok(());
+    }
+    let flag = format!("$.\"{}\"", crate::names::VIEW_ONCE);
+    db.execute(
+        "DELETE FROM msg WHERE media IS NOT NULL AND json_extract(media, ?1) = 1",
+        params![flag],
+    )
+    .map_err(sql)?;
+    db.execute_batch("PRAGMA user_version = 1").map_err(sql)
+}
+
+/// What stays of a message whose disappearing timer is up: that there was one (so the backfill
+/// doesn't fetch and add it again), without anything of it.
+const GONE: &str = "gone";
+
+/// Forget what `room_id`'s expired messages said. Returns how many.
+fn forget_expired(
+    db: &Connection,
+    room_id: &str,
+    timers: &crate::disappearing::Timers,
+    now: u64,
+) -> Result<usize> {
+    let ms = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+    let mut forgotten = 0;
+    for p in timers.periods() {
+        // Sent at or before this: its time is up.
+        let Some(up_to) = now.checked_sub(p.timer_ms) else {
+            continue;
+        };
+        forgotten += db
+            .execute(
+                "UPDATE msg SET body = '', kind = ?5, link = 0, media = NULL
+                 WHERE room_id = ?1 AND ts >= ?2 AND ts < ?3 AND ts <= ?4 AND kind <> ?5",
+                params![room_id, ms(p.since), ms(p.until), ms(up_to), GONE],
+            )
+            .map_err(sql)?;
+    }
+    Ok(forgotten)
+}
+
+fn now_ms() -> u64 {
+    matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now()
+        .get()
+        .into()
+}
+
 impl SearchIndex {
+    /// [`forget_expired`] in every chat known to have a timer (or `room_id` only): before
+    /// anything is looked up, at the start and every minute.
+    fn forget_all_expired(&self, room_id: Option<&str>) -> Result<()> {
+        let rooms = match room_id {
+            Some(room) => crate::disappearing::known(room)
+                .map(|t| (room.to_owned(), t))
+                .into_iter()
+                .collect(),
+            None => crate::disappearing::all_known(),
+        };
+        let db = self.db.lock().unwrap();
+        for (room, timers) in &rooms {
+            let forgotten = forget_expired(&db, room, timers, now_ms())?;
+            if forgotten > 0 {
+                info!(forgotten, "search: forgot messages that disappeared");
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
     pub(crate) fn open(store_dir: &Path) -> Result<Self> {
         // In a browser there are no files: the index lives in memory for now (rebuilt by the
@@ -345,6 +421,7 @@ impl SearchIndex {
             db.execute("UPDATE backfill SET done = 0, token = NULL, events = 0", [])
                 .map_err(sql)?;
         }
+        forget_view_once(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             priority: Mutex::default(),
@@ -424,7 +501,7 @@ impl SearchIndex {
                 } => {
                     tx.execute(
                         "UPDATE msg SET body = ?2, kind = ?3, link = ?4, media = COALESCE(?5, media)
-                         WHERE event_id = ?1 AND sender = ?6",
+                         WHERE event_id = ?1 AND sender = ?6 AND kind <> 'gone'",
                         params![
                             target,
                             body,
@@ -441,6 +518,10 @@ impl SearchIndex {
                         .map_err(sql)?;
                 }
             }
+        }
+        // History can bring messages back that disappeared long ago (other apps' aren't deleted).
+        if let Some(timers) = crate::disappearing::known(room_id) {
+            forget_expired(&tx, room_id, &timers, now_ms())?;
         }
         tx.commit().map_err(sql)?;
         Ok(known)
@@ -515,6 +596,7 @@ impl SearchIndex {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Row>> {
+        self.forget_all_expired(room_id)?;
         let mut rows = Vec::new();
         for (table, fts) in [
             ("msg_words", word_query(query)),
@@ -578,6 +660,7 @@ impl SearchIndex {
         limit: usize,
         filter: Option<&str>,
     ) -> Result<Vec<Row>> {
+        self.forget_all_expired(Some(room_id))?;
         // A filter matches the text (links) or the file name, anywhere, ignoring case.
         let pattern = filter.map(str::trim).filter(|f| !f.is_empty()).map(|f| {
             let escaped = f
@@ -651,7 +734,7 @@ impl SearchIndex {
     fn first_at(&self, room_id: &str, ts: i64) -> Result<Option<String>> {
         let db = self.db.lock().unwrap();
         db.query_row(
-            "SELECT event_id FROM msg WHERE room_id = ?1 AND ts >= ?2 ORDER BY ts LIMIT 1",
+            "SELECT event_id FROM msg WHERE room_id = ?1 AND ts >= ?2 AND kind <> 'gone' ORDER BY ts LIMIT 1",
             params![room_id, ts],
             |r| r.get(0),
         )
@@ -745,6 +828,7 @@ fn register_media(registry: &MediaRegistry, event_id: &str, content: &Value) -> 
                 thumbnail: info.and_then(|i| i.thumbnail_source.clone()),
                 mimetype: info.and_then(|i| i.mimetype.clone()),
                 filename: c.filename().to_owned(),
+                view_once: false,
                 source: c.source,
             }
         }
@@ -755,6 +839,7 @@ fn register_media(registry: &MediaRegistry, event_id: &str, content: &Value) -> 
                 thumbnail: info.and_then(|i| i.thumbnail_source.clone()),
                 mimetype: info.and_then(|i| i.mimetype.clone()),
                 filename: c.filename().to_owned(),
+                view_once: false,
                 source: c.source,
             }
         }
@@ -764,6 +849,7 @@ fn register_media(registry: &MediaRegistry, event_id: &str, content: &Value) -> 
                 thumbnail: None,
                 mimetype: c.info.as_deref().and_then(|i| i.mimetype.clone()),
                 filename: c.filename().to_owned(),
+                view_once: false,
                 source: c.source,
             }
         }
@@ -773,6 +859,7 @@ fn register_media(registry: &MediaRegistry, event_id: &str, content: &Value) -> 
                 thumbnail: None,
                 mimetype: c.info.as_deref().and_then(|i| i.mimetype.clone()),
                 filename: c.filename().to_owned(),
+                view_once: false,
                 source: c.source,
             }
         }
@@ -1106,7 +1193,20 @@ pub(crate) fn install(
     // Keys arriving later (backup download, forwarded keys): index what they open.
     let keyed = index.clone();
     let keys_client = client.clone();
-    let keys_task = crate::rt::spawn(async move {
+    let expiring = index.clone();
+    // Expired messages leave the index within a minute, and as soon as a chat's timer is known.
+    let expire = async move {
+        let mut changes = crate::disappearing::changes();
+        loop {
+            let index = expiring.clone();
+            let done = crate::rt::blocking(move || index.forget_all_expired(None)).await;
+            if let Ok(Err(e)) = done {
+                warn!("search: expired messages: {e}");
+            }
+            crate::disappearing::changed_or(&mut changes, Duration::from_secs(60)).await;
+        }
+    };
+    let keys = async move {
         use futures_util::StreamExt;
         let Some(mut stream) = keys_client.encryption().room_keys_received_stream().await else {
             return;
@@ -1119,6 +1219,9 @@ pub(crate) fn install(
                 .collect();
             retry_undecrypted(&keys_client, &keyed, Some(keys)).await;
         }
+    };
+    let keys_task = crate::rt::spawn(async move {
+        futures_util::future::join(expire, keys).await;
     })
     .abort_handle();
     let live = index.clone();
@@ -1265,6 +1368,7 @@ async fn backfill(client: &Client, index: &Arc<SearchIndex>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn raw(v: Value) -> Raw<AnySyncTimelineEvent> {
         Raw::new(&v).unwrap().cast_unchecked()
@@ -1376,6 +1480,73 @@ mod tests {
         assert!(index.undecrypted_rows(None).unwrap().is_empty());
     }
 
+    /// A message from another app, never deleted on the server: past its timer nothing of it is
+    /// found, also when history or an edit brings it again.
+    #[test]
+    fn expired_messages_are_forgotten() {
+        let index = index();
+        let sent = |id: &str, ts: i64, content: Value| {
+            raw(
+                json!({ "type": "m.room.message", "event_id": id, "sender": "@a:x",
+                "origin_server_ts": ts, "content": content }),
+            )
+        };
+        let text = |t: &str| json!({ "msgtype": "m.text", "body": t });
+        let before = sent("$before", 50, text("secret before"));
+        let old = sent("$old", 150, text("secret https://x.org/a"));
+        let photo = sent(
+            "$photo",
+            160,
+            json!({ "msgtype": "m.image", "body": "secret.jpg", "url": "mxc://x/y" }),
+        );
+        let new = sent("$new", 390, text("secret new"));
+        let all = [&before, &old, &photo, &new];
+        assert_eq!(index.apply("!r", &all).unwrap(), 0);
+
+        // 100 ms from t=100, then 1000 ms from t=300. Now: t=400.
+        let timers = crate::disappearing::Timers {
+            current: Some(crate::disappearing::Disappearing {
+                timer_ms: 1000,
+                since: 300,
+            }),
+            past: vec![crate::disappearing::PastTimer {
+                timer_ms: 100,
+                since: 100,
+                until: 300,
+            }],
+        };
+        let forget = |now| forget_expired(&index.db.lock().unwrap(), "!r", &timers, now).unwrap();
+        assert_eq!(forget(249), 0);
+        assert_eq!(forget(400), 2);
+        assert_eq!(forget(400), 0);
+        assert_eq!(found(&index, "secret"), ["$new", "$before"]);
+        assert!(found(&index, "x.org").is_empty());
+        for kind in [KindFilter::Media, KindFilter::Links] {
+            assert!(
+                index
+                    .listing("!r", kind, None, 10, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Seen again in the history: known, and still nothing of it.
+        assert_eq!(index.apply("!r", &all).unwrap(), 4);
+        // Edited afterwards.
+        let edit = raw(
+            json!({ "type": "m.room.message", "event_id": "$edit", "sender": "@a:x",
+            "origin_server_ts": 410, "content": { "msgtype": "m.text", "body": "* secret again",
+                "m.new_content": { "msgtype": "m.text", "body": "secret again" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$old" } } }),
+        );
+        index.apply("!r", &[&edit]).unwrap();
+        assert_eq!(found(&index, "secret"), ["$new", "$before"]);
+        // Jumping to that moment lands on a message that can be seen.
+        assert_eq!(index.first_at("!r", 140).unwrap(), Some("$new".into()));
+        // The other chat isn't concerned; the last one goes in its turn.
+        assert_eq!(forget(1390), 1);
+        assert_eq!(found(&index, "secret"), ["$before"]);
+    }
+
     #[test]
     fn reply_fallback_is_not_indexed() {
         assert_eq!(
@@ -1408,6 +1579,38 @@ mod tests {
             .unwrap();
         assert_eq!(links[0].event_id, "$l");
         assert_eq!(found(&index, "vacances"), vec!["$p"]);
+    }
+
+    #[test]
+    fn view_once_media_is_never_listed() {
+        let index = index();
+        let photo = |id: &str, view_once: bool| {
+            raw(serde_json::json!({
+                "type": "m.room.message", "event_id": id, "sender": "@a:x", "origin_server_ts": 1,
+                "content": { "msgtype": "m.image", "body": "secret.jpg", "url": "mxc://x/y",
+                             "com.alwy.chat.view_once": view_once }
+            }))
+        };
+        index
+            .apply("!r:x", &[&photo("$once", true), &photo("$normal", false)])
+            .unwrap();
+        assert_eq!(found(&index, "secret"), vec!["$normal"]);
+        // Indexed by an older version: taken out when the index opens.
+        let db = index.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO msg (event_id, room_id, sender, ts, kind, body, link, media)
+             VALUES ('$old', '!r:x', '@a:x', 1, 'image', 'secret.jpg', 0, ?1)",
+            params![r#"{"msgtype":"m.image","com.alwy.chat.view_once":true}"#],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA user_version = 0").unwrap();
+        forget_view_once(&db).unwrap();
+        drop(db);
+        assert_eq!(found(&index, "secret"), vec!["$normal"]);
+        let media = index
+            .listing("!r:x", KindFilter::Media, None, 10, None)
+            .unwrap();
+        assert_eq!(media.len(), 1);
     }
 
     #[test]

@@ -24,6 +24,8 @@ use tauri_plugin_opener::OpenerExt;
 
 #[cfg(target_os = "android")]
 mod bubbles;
+#[cfg(not(target_os = "android"))]
+mod labels;
 mod native_call;
 mod updates;
 // Windows APIs (window list, WebView2 shared buffers) are FFI.
@@ -228,10 +230,17 @@ async fn open_space(
     core: State<'_, AppCore>,
     space_id: String,
     on_children: Channel<Vec<alwy_core::spaces::SpaceChild>>,
+    on_error: Channel<Option<String>>,
 ) -> alwy_core::Result<()> {
-    core.open_space(&space_id, move |children| {
-        let _ = on_children.send(children);
-    })
+    core.open_space(
+        &space_id,
+        move |children| {
+            let _ = on_children.send(children);
+        },
+        move |error| {
+            let _ = on_error.send(error.map(|e| e.to_string()));
+        },
+    )
     .await
 }
 
@@ -423,6 +432,18 @@ async fn report_room(
     core.report_room(&room_id, &reason).await
 }
 
+/// Report one person: "user", or "chat" if the server only takes reports of chats.
+#[tauri::command]
+async fn report_user(
+    core: State<'_, AppCore>,
+    user_id: String,
+    room_id: Option<String>,
+    reason: String,
+) -> alwy_core::Result<alwy_core::manage::Reported> {
+    core.report_user(&user_id, room_id.as_deref(), &reason)
+        .await
+}
+
 #[tauri::command]
 async fn add_to_space(
     core: State<'_, AppCore>,
@@ -602,8 +623,10 @@ async fn send_location(
     room_id: String,
     geo_uri: String,
     description: String,
+    reply_to: Option<String>,
 ) -> alwy_core::Result<()> {
-    core.send_location(&room_id, &geo_uri, &description).await
+    core.send_location(&room_id, &geo_uri, &description, reply_to.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -804,6 +827,16 @@ async fn ring_user(core: State<'_, AppCore>, user_id: String) -> alwy_core::Resu
     core.ring_user(&user_id).await
 }
 
+/// Ring everyone in the group whose call we're in (not those already in it, nor `except`): who
+/// was rung.
+#[tauri::command]
+async fn ring_everyone(
+    core: State<'_, AppCore>,
+    except: Vec<String>,
+) -> alwy_core::Result<Vec<String>> {
+    core.ring_everyone(&except).await
+}
+
 /// Raise or lower our hand in the call we're in.
 #[tauri::command]
 async fn raise_hand(core: State<'_, AppCore>, raised: bool) -> alwy_core::Result<()> {
@@ -827,6 +860,17 @@ async fn ring_active(core: State<'_, AppCore>, room_id: String) -> alwy_core::Re
     Ok(core.ring_still_on(&room_id).await)
 }
 
+/// What became of a ring: "ringing", "answered" or "declined" (by any of our devices), "over"
+/// (missed); None if the server couldn't be asked.
+#[tauri::command]
+async fn ring_state(
+    core: State<'_, AppCore>,
+    room_id: String,
+    notification_id: Option<String>,
+) -> alwy_core::Result<Option<alwy_core::rtc::RingState>> {
+    Ok(core.ring_state(&room_id, notification_id.as_deref()).await)
+}
+
 #[tauri::command]
 async fn create_poll(
     core: State<'_, AppCore>,
@@ -835,9 +879,17 @@ async fn create_poll(
     answers: Vec<String>,
     disclosed: bool,
     multiple: bool,
+    reply_to: Option<String>,
 ) -> alwy_core::Result<()> {
-    core.create_poll(&room_id, &question, &answers, disclosed, multiple)
-        .await
+    core.create_poll(
+        &room_id,
+        &question,
+        &answers,
+        disclosed,
+        multiple,
+        reply_to.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1147,8 +1199,8 @@ async fn background_camera(app: tauri::AppHandle, on: bool, front: bool) -> Resu
     }
 }
 
-/// Android: the photo/video viewer is open, so a phone may turn sideways while it is (the rest of
-/// the app stays upright on phones; MainActivity.applyOrientation).
+/// The photo/video viewer is open (iPhone: a call too), so a phone may turn sideways while it is
+/// (the rest of the app stays upright on phones; Android: MainActivity.applyOrientation).
 #[tauri::command]
 async fn viewer_rotation(app: tauri::AppHandle, on: bool) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -1160,7 +1212,9 @@ async fn viewer_rotation(app: tauri::AppHandle, on: bool) -> Result<(), String> 
         )
         .await
         .map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    tauri_plugin_photos::viewer_rotation(&app, on).await?;
+    #[cfg(desktop)]
     let _ = (app, on);
     Ok(())
 }
@@ -1361,7 +1415,7 @@ async fn system_edges(app: tauri::AppHandle) -> Result<Option<serde_json::Value>
     }
 }
 
-/// Android: system bar icons (dark on a light theme) and the colour behind them.
+/// Phones: system bar icons (dark on a light theme); Android: the colour behind them too.
 #[tauri::command]
 async fn set_system_bars(
     app: tauri::AppHandle,
@@ -1379,7 +1433,12 @@ async fn set_system_bars(
             .await
             .map_err(|e| e.to_string())
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = background;
+        tauri_plugin_photos::set_bars(&app, light).await
+    }
+    #[cfg(desktop)]
     {
         let _ = (app, light, background);
         Ok(())
@@ -1630,8 +1689,10 @@ async fn edit_message(
     item_id: String,
     body: String,
     mentions: Vec<MentionInput>,
+    emotes: Option<Vec<alwy_core::emotes::EmoteInput>>,
 ) -> alwy_core::Result<()> {
-    core.edit_message(&room_id, &item_id, &body, &mentions)
+    let emotes = emotes.unwrap_or_default();
+    core.edit_message(&room_id, &item_id, &body, &mentions, &emotes)
         .await
 }
 
@@ -2052,7 +2113,11 @@ async fn send_picked(
     let path = picked_file(&app, &path)?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let result = core.send_file(&room_id, file, bytes).await;
-    let _ = std::fs::remove_file(&path);
+    // Not sent: kept, the UI puts it back in the message bar (and `discard_picked` removes it;
+    // whatever is left goes at the next start).
+    if result.is_ok() {
+        let _ = std::fs::remove_file(&path);
+    }
     result.map_err(|e| e.to_string())
 }
 
@@ -2127,14 +2192,28 @@ async fn send_voice(
     mime: String,
     duration_ms: u64,
     waveform: Vec<f32>,
+    reply_to: Option<String>,
 ) -> Result<(), String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(audio)
         .map_err(|e| e.to_string())?;
-    core.send_voice(&room_id, bytes, &mime, duration_ms, waveform)
-        .await
-        .map_err(|e| e.to_string())
+    core.send_voice(
+        &room_id,
+        bytes,
+        &mime,
+        duration_ms,
+        waveform,
+        reply_to.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The biggest file the homeserver takes, in bytes.
+#[tauri::command]
+async fn max_upload_size(core: State<'_, AppCore>) -> alwy_core::Result<u64> {
+    core.max_upload_size().await
 }
 
 #[tauri::command]
@@ -2373,6 +2452,18 @@ async fn set_disappearing(
     core.set_disappearing(&room_id, timer_ms).await
 }
 
+/// Every chat's disappearing timers, now and on each change.
+/// Async: the core spawns its watcher on the Tokio runtime.
+#[tauri::command]
+async fn subscribe_timers(
+    core: State<'_, AppCore>,
+    on_timers: Channel<std::collections::HashMap<String, alwy_core::disappearing::ChatTimers>>,
+) -> alwy_core::Result<()> {
+    core.subscribe_timers(move |timers| {
+        let _ = on_timers.send(timers);
+    })
+}
+
 /// Whether the server deletes this chat's disappearing messages (else the sender's app).
 #[tauri::command]
 fn disappearing_by_server(core: State<'_, AppCore>, room_id: String) -> alwy_core::Result<bool> {
@@ -2395,8 +2486,10 @@ async fn send_sticker(
     url: String,
     body: String,
     info: Option<serde_json::Value>,
+    reply_to: Option<String>,
 ) -> alwy_core::Result<()> {
-    core.send_sticker(&room_id, &url, &body, info).await
+    core.send_sticker(&room_id, &url, &body, info, reply_to.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -2984,8 +3077,9 @@ async fn clear_notifications(app: tauri::AppHandle, room_id: String) -> Result<(
     Ok(())
 }
 
-/// Android: the notification texts in the app's language (the Kotlin side shows
-/// notifications while the UI may not run).
+/// The texts shown outside the app's window, in the app's language: notifications and, on
+/// computers, the tray menu (on Android the Kotlin side keeps them: it shows notifications
+/// while the UI may not run).
 #[tauri::command]
 async fn notification_labels(
     app: tauri::AppHandle,
@@ -3003,7 +3097,14 @@ async fn notification_labels(
             .map_err(|e| e.to_string())?;
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (app, labels);
+    {
+        let _changed = labels::set(&app, labels);
+        #[cfg(desktop)]
+        if _changed && let Some(tray) = app.tray_by_id("main") {
+            let menu = tray_menu(&app).map_err(|e| e.to_string())?;
+            tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -3166,7 +3267,8 @@ pub fn run() {
             let _ = handle.emit("call-signal", signal);
         });
         // Auto-save (chats chosen in their settings): Android writes to the cache, then
-        // MediaStore takes the file into the gallery; computers save to ~/Pictures/AlwyChat.
+        // MediaStore takes the file into the gallery; iPhone the same with Photos; computers
+        // save to ~/Pictures/AlwyChat.
         #[cfg(target_os = "android")]
         if let Ok(cache) = app.path().app_cache_dir() {
             let handle = app.handle().clone();
@@ -3190,7 +3292,21 @@ pub fn run() {
                 });
             });
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        if let Ok(cache) = app.path().app_cache_dir() {
+            let handle = app.handle().clone();
+            core.on_auto_save(&cache.join("saving"), move |saved| {
+                let handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let path = std::path::Path::new(&saved.path);
+                    let video = saved.mime.starts_with("video/");
+                    if let Err(e) = tauri_plugin_photos::save(&handle, path, video).await {
+                        tracing::warn!("auto-save to Photos: {e}");
+                    }
+                });
+            });
+        }
+        #[cfg(desktop)]
         if let Ok(pictures) = app.path().picture_dir() {
             core.on_auto_save(&pictures.join("AlwyChat"), |_| {});
         }
@@ -3248,16 +3364,17 @@ pub fn run() {
             }
             #[cfg(not(target_os = "android"))]
             let title = if n.is_dm {
-                n.sender_name
+                labels::text(&n.sender_name)
             } else {
-                format!("{} · {}", n.sender_name, n.room_name)
+                format!("{} · {}", labels::text(&n.sender_name), n.room_name)
             };
             #[cfg(not(target_os = "android"))]
             if let Err(e) = handle
                 .notification()
                 .builder()
                 .title(title)
-                .body(n.body)
+                // The core's own texts ("📷 Photo") are English.
+                .body(labels::text(&n.body))
                 // Read back when it's clicked (see `on_action` in setup).
                 .extra("room_id", &n.room_id)
                 .show()
@@ -3323,6 +3440,8 @@ pub fn run() {
                 }
             });
         }
+        #[cfg(not(target_os = "android"))]
+        labels::load(app.handle());
         // No tray library → no tray (building one would abort the app), just minimise on close.
         #[cfg(desktop)]
         {
@@ -3401,6 +3520,7 @@ pub fn run() {
             native_call::native_call_set_soundboard_off,
             native_call::native_call_set_volume,
             native_call::native_call_set_soundboard_volume,
+            native_call::native_call_set_mic_gain,
             native_call::native_call_set_setup,
             native_call::native_devices,
             native_call::native_camera_preview,
@@ -3448,6 +3568,7 @@ pub fn run() {
             set_countdowns,
             space_categories,
             disappearing_by_server,
+            subscribe_timers,
             send_sticker,
             add_own_emote,
             remove_own_emote,
@@ -3468,7 +3589,9 @@ pub fn run() {
             file_action,
             decline_call,
             ring_user,
+            ring_everyone,
             ring_active,
+            ring_state,
             raise_hand,
             call_react,
             call_alert,
@@ -3511,6 +3634,7 @@ pub fn run() {
             enable_room_encryption,
             set_notify_mode,
             report_room,
+            report_user,
             add_to_space,
             remove_from_space,
             set_suggested,
@@ -3585,6 +3709,7 @@ pub fn run() {
             discard_picked,
             chat_media_hd,
             set_chat_media_hd,
+            max_upload_size,
             get_settings,
             set_settings,
             set_pinned,
@@ -3641,12 +3766,22 @@ fn init_android_tls() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The tray icon's menu, in the app's language (made again when that changes).
+#[cfg(desktop)]
+fn tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let item = |id: &str, english: &str| {
+        let text = labels::label(&format!("tray_{id}"), english);
+        MenuItem::with_id(app, id, text, true, None::<&str>)
+    };
+    let show = item("show", "Open AlwyChat")?;
+    let restart = item("restart", "Restart")?;
+    let quit = item("quit", "Quit")?;
+    Menu::with_items(app, &[&show, &restart, &quit])
+}
+
 #[cfg(desktop)]
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Open AlwyChat", true, None::<&str>)?;
-    let restart = MenuItem::with_id(app, "restart", "Restart", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &restart, &quit])?;
+    let menu = tray_menu(app.handle())?;
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("bundled icon"))
         .tooltip("AlwyChat")
@@ -4031,6 +4166,12 @@ fn serve_picked(
     name: &str,
 ) -> http::Response<Vec<u8>> {
     let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+    // Played in pieces: read once, not once per piece (see `keep_playing`).
+    let ranged = request.headers().contains_key(http::header::RANGE);
+    let key = format!("_picked/{name}");
+    if ranged && let Some(playing) = playing_media(&key) {
+        return respond_with_range(request, &playing.0, &playing.1);
+    }
     // File name only: no way out of the picked folder.
     let bytes = std::path::Path::new(name.as_ref())
         .file_name()
@@ -4038,6 +4179,10 @@ fn serve_picked(
     match bytes {
         Some(bytes) => {
             let mime = alwy_core::media::sniff(&bytes).to_owned();
+            if ranged {
+                let playing = keep_playing(&key, bytes, mime);
+                return respond_with_range(request, &playing.0, &playing.1);
+            }
             respond_with_range(request, &bytes, &mime)
         }
         None => http::Response::builder()
@@ -4046,6 +4191,16 @@ fn serve_picked(
             .expect("valid response"),
     }
 }
+
+/// The most of a file given in one answer to a `Range`, and without one (see
+/// `respond_with_range`).
+const PIECE_MAX: usize = if cfg!(target_os = "android") {
+    4 * 1024 * 1024
+} else {
+    usize::MAX
+};
+/// (Android only.)
+const WHOLE_MAX: usize = 96 * 1024 * 1024;
 
 /// Full body, or the requested `Range` (videos need it to play and seek in WebKit).
 fn respond_with_range(
@@ -4071,8 +4226,20 @@ fn respond_with_range(
             } else {
                 end.parse().ok()?
             };
+            // A player asks for "everything from here": on Android each answer is copied into one
+            // Java array, and a long video crashed the app (OutOfMemoryError). It asks for the
+            // next piece by itself.
+            let end = end.min(start.saturating_add(PIECE_MAX - 1));
             (start <= end && end < total).then_some((start, end))
         });
+    // Without a range there's no smaller answer: refused rather than crashing.
+    if cfg!(target_os = "android") && range.is_none() && total > WHOLE_MAX {
+        tracing::warn!("media of {} MB asked for whole", total >> 20);
+        return http::Response::builder()
+            .status(http::StatusCode::PAYLOAD_TOO_LARGE)
+            .body(Vec::new())
+            .expect("valid response");
+    }
     match range {
         Some((start, end)) => builder
             .status(http::StatusCode::PARTIAL_CONTENT)
@@ -4093,7 +4260,12 @@ static PLAYING: std::sync::Mutex<Option<(String, Playing, std::time::Instant)>> 
 /// How long a played file stays in memory after its last piece was asked for.
 const PLAYING_KEPT: std::time::Duration = std::time::Duration::from_secs(45);
 /// Bigger files aren't kept (they'd hold that much memory while playing).
-const PLAYING_MAX: usize = 400 * 1024 * 1024;
+/// (Except on Android, which gets every file in small pieces: each would fetch it again.)
+const PLAYING_MAX: usize = if cfg!(target_os = "android") {
+    usize::MAX
+} else {
+    400 * 1024 * 1024
+};
 
 fn playing_media(key: &str) -> Option<Playing> {
     let mut playing = PLAYING.lock().unwrap();

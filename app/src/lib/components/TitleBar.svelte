@@ -56,6 +56,13 @@
     border-radius: 10px;
     background: color-mix(in srgb, var(--surface) 88%, transparent);
   }
+  /* Over the call screen, dark in every theme (CallView sets this). */
+  :global(html[data-call-dark]) .buttons {
+    --surface: #15181f;
+    --surface-hover: #20242e;
+    --muted: #8b91a1;
+    --text: #eceef3;
+  }
   button {
     display: grid;
     width: 30px;

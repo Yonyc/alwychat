@@ -4,6 +4,7 @@
 
 import { inBody } from "$lib/layout";
 import type { Component } from "svelte";
+import { friendlyError } from "$lib/errors";
 import { tr } from "$lib/i18n/index.svelte";
 
 export interface MenuItem {
@@ -20,9 +21,14 @@ export type MenuEntry = MenuItem | "-" | "" | false | null | undefined;
 
 class ContextMenu {
   open = $state<{ x: number; y: number; title?: string; items: (MenuItem | "-")[] } | null>(null);
-  toast = $state<string | null>(null);
+  /** A short message, with something to tap ("Undo") or not. Drawn by Overlays.svelte. */
+  toast = $state<{ message: string; action?: { label: string; run: () => unknown } } | null>(null);
+  #toastTimer: ReturnType<typeof setTimeout> | undefined;
   /** Messages to forward (opens the chat picker). */
   forwarding = $state<{ roomId: string; eventIds: string[] } | null>(null);
+
+  /** Someone to report (opens the question), and the chat they were met in, if any. */
+  reporting = $state<{ userId: string; name: string; roomId: string | null } | null>(null);
 
   show(event: MouseEvent, entries: MenuEntry[], title?: string) {
     event.preventDefault();
@@ -39,6 +45,12 @@ class ContextMenu {
     this.open = { x: at.x, y: at.y, title, items };
   }
 
+  /** From a button (⋯): the menu opens under it. */
+  showUnder(event: MouseEvent, entries: MenuEntry[], title?: string) {
+    const r = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    this.show(new MouseEvent("click", { clientX: r.left, clientY: r.bottom + 4 }), entries, title);
+  }
+
   close() {
     this.open = null;
   }
@@ -49,13 +61,19 @@ class ContextMenu {
       const result = await item.run();
       if (typeof result === "string" && result) this.flash(result);
     } catch (e) {
-      this.flash(tr("Something went wrong: {e}", { e: String(e) }));
+      this.flash(tr("Something went wrong: {e}", { e: friendlyError(e) }));
     }
   }
 
-  flash(message: string) {
-    this.toast = message;
-    setTimeout(() => this.toast === message && (this.toast = null), 3500);
+  flash(message: string, action?: { label: string; run: () => unknown }) {
+    clearTimeout(this.#toastTimer);
+    this.toast = { message, action };
+    this.#toastTimer = setTimeout(() => (this.toast = null), action ? 7000 : 4000);
+  }
+
+  dismissToast() {
+    clearTimeout(this.#toastTimer);
+    this.toast = null;
   }
 
   forward(roomId: string, eventIds: string[]) {

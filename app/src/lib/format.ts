@@ -80,12 +80,26 @@ export function dayLabel(ms: number, now = Date.now()): string {
   return d.getFullYear() === today.getFullYear() ? longDate.format(d) : longDateYear.format(d);
 }
 
+const whole = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+const tenths = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
+const percentage = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 0 });
+
 /** File size: 830 B · 42 KB · 3.1 MB. */
 export function formatSize(bytes: number | null | undefined): string {
   if (bytes == null) return "";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes < 1024) return tr("{n} B", { n: bytes });
+  if (bytes < 1024 ** 2) return tr("{n} KB", { n: whole.format(bytes / 1024) });
+  return tr("{n} MB", { n: tenths.format(bytes / 1024 ** 2) });
+}
+
+/** At most one decimal, with the language's comma or point. */
+export function decimal(n: number): string {
+  return tenths.format(n);
+}
+
+/** 0.42 → "42%" ("42 %" in French). */
+export function percent(part: number): string {
+  return percentage.format(part);
 }
 
 /** Media length: 0:42 · 12:05. */

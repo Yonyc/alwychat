@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { vanishesAt } from "$lib/disappearing";
   import { holdUntilLift } from "$lib/touchHold";
   import { encryption } from "$lib/stores/encryption.svelte";
   import Copy from "@lucide/svelte/icons/copy";
@@ -24,7 +25,16 @@
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import { fade, scale, slide } from "svelte/transition";
-  import { isAndroid, openExternal, retrySend, sendDespiteIdentityChanges, type MessageEntry, type Reaction } from "$lib/backend";
+  import { isAndroid, maxUploadSize, openExternal, retrySend, sendDespiteIdentityChanges, touchKeyboard, type MessageEntry, type Reaction } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
+  import { coreText } from "$lib/coreText";
+  import { nameInChat } from "$lib/nickname";
+  import { beside } from "$lib/beside";
+  import { focusTrap } from "$lib/focusTrap";
+  import { contextMenu, type MenuEntry } from "$lib/stores/menu.svelte";
+  import { chat } from "$lib/stores/chat.svelte";
+  import { connection } from "$lib/stores/connection.svelte";
+  import Clock from "@lucide/svelte/icons/clock";
   import MapPin from "@lucide/svelte/icons/map-pin";
   import { liveLocation, untilTime } from "$lib/stores/liveLocation.svelte";
   import { clockTime, messageStamp } from "$lib/format";
@@ -34,7 +44,7 @@
   import VoicePlayer from "./VoicePlayer.svelte";
   import LinkPreview from "./LinkPreview.svelte";
   import PollView from "./PollView.svelte";
-  import { formatDuration, formatSize } from "$lib/format";
+  import { formatDuration, formatSize, percent } from "$lib/format";
 
   let {
     msg,
@@ -67,6 +77,7 @@
     onSeen,
     album = null,
     wide = false,
+    now = 0,
   }: {
     msg: MessageEntry;
     /** First / last of a run of messages from the same sender: drives corners, name and avatar. */
@@ -116,6 +127,8 @@
     /** Wide chat (computer): Discord layout, everyone on the left under avatar, name and time,
      * no bubbles, so our messages aren't far from the others'. */
     wide?: boolean;
+    /** The chat's clock (ms), for what expires. */
+    now?: number;
   } = $props();
   const own = $derived(msg.is_own && !wide);
 
@@ -129,7 +142,9 @@
     new Map((album ?? []).flatMap((m) => (m.content.kind === "image" ? [[m.content.media, m.content.blurhash] as const] : []))),
   );
   /** Read receipts sit under the album's last photo. */
-  const seenBy = $derived(album?.at(-1)?.seen_by ?? msg.seen_by);
+  // (Not whoever wrote it: the server counts writing a message as having read up to it.)
+  const seenBy = $derived((album?.at(-1)?.seen_by ?? msg.seen_by).filter((r) => r.user_id !== msg.sender));
+  const seenNames = $derived(tr("Seen by {value}", { value: seenBy.map((r) => nameInChat(r.user_id, r.name)).join(", ") }));
 
   const MENTION_LINK = /^https:\/\/matrix\.to\/#\/[@!#]/;
   /** Largest side of an image/video preview in the timeline, in CSS px. */
@@ -138,10 +153,11 @@
   let pickerOpen = $state(false);
   /** The full emoji picker, from the quick picker's "+". */
   let anyEmoji = $state(false);
+  const closePicker = () => ((pickerOpen = false), (anyEmoji = false));
   $effect(() => {
-    if (menuOpen || pickerOpen) return onBack(() => ((menuOpen = false), (pickerOpen = false)));
+    if (pickerOpen) return onBack(closePicker);
   });
-  let menuOpen = $state(false);
+  let bubble = $state<HTMLElement>();
 
   const c = $derived(msg.content);
 
@@ -157,7 +173,7 @@
       case "file":
         return c.caption ?? "";
       case "media":
-        return c.label;
+        return coreText(c.label);
       case "location":
       case "live_location":
         return "";
@@ -176,11 +192,11 @@
           case "before_joined":
             return tr("🔒 Sent before you joined this chat");
           case "withheld":
-            return tr("🔒 The sender didn't share this message with this device");
+            return tr("🔒 The sender's app didn't send this device the key to this message. Ask them to send it again.");
           case "unverified_sender":
-            return tr("🔒 Sent from a device that isn't verified");
+            return tr("🔒 Sent from a device that isn't confirmed");
           default:
-            return tr("🔒 This device doesn't have the key for this message");
+            return tr("🔒 This device doesn't have the key to this message. Opening AlwyChat on your other devices may bring it.");
         }
       case "unsupported":
         return tr("Unsupported message");
@@ -245,6 +261,12 @@
 
   /** Unlocking this device, or its key backup, could still decrypt locked messages. */
   const canUnlock = $derived(encryption.locked || encryption.backupMissing);
+  /** What was sent then has disappeared. */
+  const isUp = (sentAt?: number | null) => !!sentAt && (vanishesAt(chat.style, sentAt) ?? Infinity) <= now;
+  /** It quotes a disappearing message whose time is up: gone here too. */
+  const quoteGone = $derived.by(() => {
+    return isUp(msg.reply_to?.timestamp);
+  });
   const muted = $derived(["redacted", "unable_to_decrypt", "unsupported"].includes(c.kind));
   const big = $derived((msg.only_emojis || onlyCustomEmoji) && c.kind === "text" && !msg.reply_to);
   /** Photos, videos, albums and stickers are drawn without a bubble background (not a
@@ -260,27 +282,48 @@
   /** An album's photos each upload on their own. */
   const albumProgress = $derived(new Map((album ?? []).flatMap((m) => (m.content.kind === "image" && uploading(m) != null ? [[m.content.media, uploading(m)!] as const] : []))));
   const albumSize = $derived(album && album.length > 1 ? album.length : 0);
-  const canSaveToGallery = $derived(albumSize > 0 || ((c.kind === "image" || c.kind === "video") && !muted));
+  const canSaveToGallery = $derived(albumSize > 0 || ((c.kind === "image" || c.kind === "video") && !c.view_once && !muted));
   const hasMenu = $derived(
-    !!onCopy || msg.can_edit || msg.can_delete || (msg.is_edited && remote) || canSaveToGallery || !!onForward || !!onSelect || (!!onThread && remote && msg.can_reply),
+    !!onCopy || msg.can_reply || msg.can_edit || msg.can_delete || (msg.is_edited && remote) || canSaveToGallery || !!onForward || !!onSelect || (!!onThread && remote && msg.can_reply),
   );
 
   // Right-click (desktop) or long-press (touch) opens the same menu as ⋯.
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
   let pressOrigin = { x: 0, y: 0 };
   /** The link under a right-click / long-press (text links and the preview card). */
-  let menuLink = $state<string | null>(null);
   function linkAt(target: EventTarget | null): string | null {
     const el = (target as Element | null)?.closest?.("a[href], [data-link]") as HTMLElement | null;
     const url = el?.dataset.link ?? el?.getAttribute("href") ?? null;
     return url && /^(https?|mailto|geo|matrix):/i.test(url) ? url : null;
   }
-  function openMenu(event: Event) {
-    menuLink = linkAt(event.target);
-    if (!hasMenu && !menuLink) return;
-    event.preventDefault();
-    pickerOpen = false;
-    menuOpen = true;
+  /** The message's menu, drawn by ContextMenu (it used to open inside the message list, where
+   * its top was cut off for the messages near the top). */
+  const menuEntries = (link: string | null): MenuEntry[] => [
+    link && onCopyLink && { label: tr("Copy link"), icon: LinkIcon, run: () => onCopyLink(link) },
+    msg.can_reply && { label: tr("Reply"), icon: Reply, run: onReply },
+    onThread && remote && msg.can_reply && { label: tr("Reply in thread"), icon: MessagesSquare, run: onThread },
+    onCopy && { label: tr("Copy text"), icon: Copy, run: onCopy },
+    canSaveToGallery && {
+      label: albumSize ? tr("Save all ({albumSize})", { albumSize }) : tr("Save"),
+      icon: Download,
+      run: onSaveToGallery,
+    },
+    onForward && { label: tr("Forward"), icon: Forward, run: onForward },
+    onSelect && { label: tr("Select"), icon: SquareCheck, run: onSelect },
+    pinned !== null && remote && onPin && {
+      label: pinned ? tr("Unpin") : tr("Pin"),
+      icon: pinned ? PinOff : Pin,
+      run: () => onPin(!pinned),
+    },
+    msg.can_edit && { label: tr("Edit"), icon: Pencil, run: onEdit },
+    msg.is_edited && remote && { label: tr("Edit history"), icon: History, run: onHistory },
+    msg.can_delete && { label: tr("Delete"), icon: Trash2, danger: true, run: onDelete },
+  ];
+  function openMenu(event: MouseEvent) {
+    const link = linkAt(event.target);
+    if (!hasMenu && !link) return;
+    closePicker();
+    contextMenu.show(event, menuEntries(link));
   }
   function pressStart(event: PointerEvent) {
     if (event.pointerType !== "touch") return;
@@ -393,32 +436,30 @@
     }, 450);
   }
   const chipPressEnd = () => clearTimeout(chipTimer);
+  /** The chat itself (in a thread, `roomId` is the thread's first message). */
+  const chatId = $derived(chat.roomId ?? roomId);
   function reactedBy(r: Reaction): string {
-    void members.load(roomId);
+    void members.load(chatId);
     const names = (r.senders ?? []).map((id) => {
-      const m = members.get(roomId, id);
-      return m.isMe ? tr("You") : m.name;
+      const m = members.get(chatId, id);
+      return m.isMe ? tr("You") : nameInChat(id, m.name);
     });
     return names.length > 12 ? `${names.slice(0, 12).join(", ")}…` : names.join(", ");
   }
 
-  /** Opens below the bubble when there's no room above it. */
-  let anyBelow = $state(false);
-  function openAnyEmoji(event: MouseEvent) {
-    anyBelow = (event.currentTarget as HTMLElement).getBoundingClientRect().top < 340;
-    anyEmoji = !anyEmoji;
-  }
   function react(key: string) {
-    pickerOpen = false;
-    anyEmoji = false;
+    closePicker();
     onReact(key);
   }
-
-  function pick(action: () => void) {
-    menuOpen = false;
-    action();
+  /** Arrow keys walk through the reactions. */
+  function onPickerKey(e: KeyboardEvent) {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const all = [...(e.currentTarget as HTMLElement).querySelectorAll("button")];
+    const at = all.indexOf(document.activeElement as HTMLButtonElement);
+    all.at(at < 0 ? 0 : (at + step) % all.length)?.focus();
   }
-
 
   /** `geo:50.85,4.35;u=20` → the point. */
   function geoPoint(uri: string): { lat: number; lon: number } | null {
@@ -443,8 +484,61 @@
     await send.catch(() => {});
     retrying = false;
   }
-  /** "Sam", from "@sam:server" (the bubble has no member list). */
-  const changedNames = $derived(msg.identity_changed.map((id) => id.slice(1).split(":")[0]).join(", "));
+  /** Why it wasn't sent, in plain words. */
+  let serverMax = $state<number | null>(null);
+  $effect(() => {
+    const e = msg.send_error;
+    if (msg.send_state === "failed" && e?.kind === "too_large" && e.max == null) void maxUploadSize().then((m) => (serverMax = m));
+  });
+  const failure = $derived.by(() => {
+    const e = msg.send_error;
+    if (msg.send_state !== "failed" || !e) return null;
+    switch (e.kind) {
+      case "too_large": {
+        const max = e.max ?? serverMax;
+        return max
+          ? tr("Not sent: too big for your server, it accepts files up to {max}.", { max: formatSize(max) })
+          : tr("Not sent: too big for your server.");
+      }
+      case "offline":
+        return tr("Not sent: can't reach your server. It goes out by itself once the connection is back.");
+      case "server":
+        return tr("Not sent: your server had a problem ({status}).", { status: e.status });
+      case "rate_limited":
+        return tr("Not sent: too many messages at once, wait a moment.");
+      case "forbidden":
+        return e.message ? tr("Not sent: not allowed here ({reason}).", { reason: e.message }) : tr("Not sent: you're not allowed to post here.");
+      case "other":
+        return tr("Not sent: {reason}", { reason: friendlyError(e.message) });
+    }
+  });
+  /** Who reset their encryption, by the names shown here. */
+  const changedNames = $derived(msg.identity_changed.map((id) => nameInChat(id, members.get(chatId, id).name)).join(", "));
+  $effect(() => {
+    if (msg.identity_changed.length) void members.load(chatId);
+  });
+
+  // A live location's card says it's over the moment its time is up.
+  let liveOver = $state(false);
+  $effect(() => {
+    const left = c.kind === "live_location" && c.is_live ? c.ends_at - Date.now() : 0;
+    liveOver = left <= 0;
+    // (setTimeout can't count further than 24 days.)
+    if (left <= 0 || left > 2 ** 31 - 1) return;
+    const t = setTimeout(() => (liveOver = true), left);
+    return () => clearTimeout(t);
+  });
+
+  // Still not gone after a moment (offline, behind another one): say so. Not at once, so that
+  // ordinary sends don't flash it.
+  const sending = $derived(msg.send_state === "sending" && msg.upload_progress == null);
+  let waiting = $state(false);
+  $effect(() => {
+    waiting = false;
+    if (!sending) return;
+    const t = setTimeout(() => (waiting = true), 2500);
+    return () => clearTimeout(t);
+  });
 </script>
 
 {#snippet uploadRing(p: number)}
@@ -453,16 +547,17 @@
       <circle cx="22" cy="22" r="19" />
       <circle class="done" cx="22" cy="22" r="19" style:stroke-dashoffset={119.38 * (1 - p)} />
     </svg>
-    <small>{p >= 0.995 ? tr("Finishing…") : `${Math.round(p * 100)}%`}</small>
+    <small>{p >= 0.995 ? tr("Finishing…") : percent(p)}</small>
   </span>
 {/snippet}
 
 
-<div class="row" class:own class:wide class:mine={msg.is_own} class:first class:last>
+<div class="row" class:mentioned={msg.mentions_me && !msg.is_own} class:unsent={msg.send_state === "failed"} class:own class:wide class:mine={msg.is_own} class:first class:last>
   {#if wide}
     <div class="avatar-slot">
       {#if first}
-        <button class="who" onclick={() => onProfile?.(msg.sender)} oncontextmenu={(e) => onPersonMenu?.(e, msg.sender, msg.sender_name, msg.is_own)} aria-label={tr("{name}'s profile", { name: msg.sender_name })}>
+        <!-- The name beside it does the same: one stop for the keyboard. -->
+        <button class="who" tabindex="-1" onclick={() => onProfile?.(msg.sender)} oncontextmenu={(e) => onPersonMenu?.(e, msg.sender, msg.sender_name, msg.is_own)} aria-label={tr("{name}'s profile", { name: msg.sender_name })}>
           <Avatar name={msg.sender_name} mxc={msg.sender_avatar} size={36} />
         </button>
       {:else}
@@ -487,7 +582,7 @@
 
     <div class="line">
       {#if !wide && showSender && !msg.is_own && last}
-        <button class="who side-avatar" onclick={() => onProfile?.(msg.sender)} oncontextmenu={(e) => onPersonMenu?.(e, msg.sender, msg.sender_name, msg.is_own)} aria-label={tr("{name}'s profile", { name: msg.sender_name })}>
+        <button class="who side-avatar" tabindex="-1" onclick={() => onProfile?.(msg.sender)} oncontextmenu={(e) => onPersonMenu?.(e, msg.sender, msg.sender_name, msg.is_own)} aria-label={tr("{name}'s profile", { name: msg.sender_name })}>
           <Avatar name={msg.sender_name} mxc={msg.sender_avatar} size={28} />
         </button>
       {/if}
@@ -499,6 +594,7 @@
       {/if}
       <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
       <div
+        bind:this={bubble}
         class="bubble"
         class:big
         class:bare
@@ -520,8 +616,8 @@
       >
         {#if msg.reply_to}
           <button class="quote" onclick={() => onJumpTo(msg.reply_to!.event_id)}>
-            <strong>{msg.reply_to.sender_name ?? "…"}</strong>
-            <span>{msg.reply_to.text ?? tr("Loading…")}</span>
+            <strong>{msg.reply_to.sender_name ? nameInChat(msg.reply_to.sender, msg.reply_to.sender_name) : "…"}</strong>
+            <span>{quoteGone ? tr("Expired message") : msg.reply_to.text != null ? coreText(msg.reply_to.text) : tr("Loading…")}</span>
           </button>
         {/if}
 
@@ -551,7 +647,7 @@
               <small>
                 {#if msg.is_own}{tr("View once · deleted when opened")}
                 {:else if opened}{tr("Opened")}
-                {:else}{tr("View once · tap to open")}{/if}
+                {:else}{touchKeyboard ? tr("View once · tap to open") : tr("View once · click to open")}{/if}
               </small>
             </span>
           </button>
@@ -590,7 +686,7 @@
           </button>
         {:else if c.kind === "live_location"}
           {@const at = c.geo_uri ? geoPoint(c.geo_uri) : null}
-          {@const live = c.is_live && c.ends_at > Date.now()}
+          {@const live = c.is_live && !liveOver}
           <div class="live-location">
             <button class="location" disabled={!at} onclick={() => at && afterTap(() => openMap(at))} title={tr("Open in maps")}>
               <span class="file-icon" class:live><MapPin size={26} /></span>
@@ -610,7 +706,7 @@
         {:else if c.kind === "poll"}
           <PollView {roomId} pollId={msg.item_id} poll={c} />
         {:else if c.kind === "audio"}
-          <VoicePlayer media={c.media} durationMs={c.duration_ms} waveform={c.waveform} own={msg.is_own} name={c.is_voice ? null : c.filename} />
+          <VoicePlayer media={c.media} durationMs={c.duration_ms} waveform={c.waveform} {own} id={msg.item_id} name={c.is_voice ? null : c.filename} who={own ? tr("You") : msg.sender_name} place={roomId} />
           {#if progress != null}<span class="up-bar audio"><span style:width="{Math.round(progress * 100)}%"></span></span>{/if}
         {:else if c.kind === "file"}
           <button class="file" onclick={() => afterTap(onSaveFile)} title={tr("Open or save")}>
@@ -618,8 +714,8 @@
             <span class="file-meta">
               <strong>{c.filename}</strong>
               <small>
-                {#if progress != null}{#if progress >= 0.995}{tr("Finishing…")}{:else}{tr("Uploading")}&#32;<span class="pct">{Math.round(progress * 100)}%</span>{/if}{c.size != null ? ` · ${formatSize(c.size)}` : ""}
-                {:else}{tr("{value}Tap to open or save", { value: c.size != null ? `${formatSize(c.size)} · ` : "" })}{/if}
+                {#if progress != null}{#if progress >= 0.995}{tr("Finishing…")}{:else}{tr("Uploading")}&#32;<span class="pct">{percent(progress)}</span>{/if}{c.size != null ? ` · ${formatSize(c.size)}` : ""}
+                {:else}{c.size != null ? `${formatSize(c.size)} · ` : ""}{touchKeyboard ? tr("Tap to open or save") : tr("Click to open or save")}{/if}
               </small>
               {#if progress != null}<span class="up-bar" class:finishing={progress >= 0.995}><span style:width="{Math.round(progress * 100)}%"></span></span>{/if}
             </span>
@@ -644,58 +740,38 @@
       </div>
 
       {#if canReact || msg.can_reply || hasMenu}
-        <div class="actions" class:open={menuOpen || pickerOpen}>
+        <div class="actions" class:open={pickerOpen}>
           {#if canReact}
-            <button onclick={() => ((pickerOpen = !pickerOpen), (menuOpen = false), (anyEmoji = false))} aria-label={tr("React")}><SmilePlus size={18} /></button>
+            <button onclick={() => ((pickerOpen = !pickerOpen), (anyEmoji = false))} aria-label={tr("React")} title={tr("React")} aria-expanded={pickerOpen}><SmilePlus size={18} /></button>
           {/if}
           {#if msg.can_reply}
-            <button onclick={onReply} aria-label={tr("Reply")}><Reply size={18} /></button>
+            <button onclick={onReply} aria-label={tr("Reply")} title={tr("Reply")}><Reply size={18} /></button>
           {/if}
           {#if hasMenu}
-            <button onclick={() => ((menuLink = null), (menuOpen = !menuOpen), (pickerOpen = false))} aria-label={tr("More")}><Ellipsis size={18} /></button>
+            <button onclick={(e) => (closePicker(), contextMenu.showUnder(e, menuEntries(null)))} aria-label={tr("More")} title={tr("More")} aria-haspopup="menu"><Ellipsis size={18} /></button>
           {/if}
         </div>
       {/if}
-      <!-- Anchored to the bubble's outer edge so they always open into the chat, never under the list. -->
-      {#if pickerOpen || menuOpen}
+      {#if pickerOpen && bubble}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="outside" onclick={() => ((menuOpen = false), (pickerOpen = false), (anyEmoji = false))}></div>
-        
-      {/if}
-      {#if pickerOpen}
-        <div class="picker" transition:scale={{ duration: 140, start: 0.8 }}>
-          {#each reactionChoices as key (key)}
-            <button onclick={() => react(key)}>{key}</button>
-          {/each}
-          <button class="more" class:on={anyEmoji} onclick={openAnyEmoji} aria-label={tr("Other reaction")}><Plus size={20} /></button>
-        </div>
-        {#if anyEmoji}
-          <div class="any-emoji" class:below={anyBelow} transition:scale={{ duration: 140, start: 0.9 }}><EmojiPicker onPick={react} /></div>
-        {/if}
-      {/if}
-      {#if menuOpen}
-        <div class="menu" transition:fade={{ duration: 100 }}>
-          {#if menuLink && onCopyLink}
-            {@const url = menuLink}
-            <button onclick={() => pick(() => onCopyLink(url))}><LinkIcon size={16} />{tr("Copy link")}</button>
-          {/if}
-          {#if onCopy}<button onclick={() => pick(onCopy)}><Copy size={16} />{tr("Copy text")}</button>{/if}
-          {#if canSaveToGallery}
-            <button onclick={() => pick(onSaveToGallery)}><Download size={16} />{albumSize ? tr("Save all ({albumSize})", { albumSize: albumSize }) : tr("Save")}</button>
-          {/if}
-          {#if pinned !== null && remote && onPin}
-            <button onclick={() => pick(() => onPin(!pinned))}>
-              {#if pinned}<PinOff size={16} />{tr("Unpin")}{:else}<Pin size={16} />{tr("Pin")}{/if}
-            </button>
-          {/if}
-          {#if onThread && remote && msg.can_reply}
-            <button onclick={() => pick(onThread)}><MessagesSquare size={16} />{tr("Reply in thread")}</button>
-          {/if}
-          {#if onForward}<button onclick={() => pick(onForward)}><Forward size={16} />{tr("Forward")}</button>{/if}
-          {#if onSelect}<button onclick={() => pick(onSelect)}><SquareCheck size={16} />{tr("Select")}</button>{/if}
-          {#if msg.can_edit}<button onclick={() => pick(onEdit)}><Pencil size={16} />{tr("Edit")}</button>{/if}
-          {#if msg.is_edited && remote}<button onclick={() => pick(onHistory)}><History size={16} />{tr("Edit history")}</button>{/if}
-          {#if msg.can_delete}<button class="danger" onclick={() => pick(onDelete)}><Trash2 size={16} />{tr("Delete")}</button>{/if}
+        <div class="outside" onclick={closePicker}></div>
+        <div
+          class="react"
+          role="toolbar"
+          tabindex="-1"
+          aria-label={tr("Reactions")}
+          use:beside={{ anchor: bubble, end: own }}
+          use:focusTrap
+          onkeydown={onPickerKey}
+          transition:scale={{ duration: 140, start: 0.9 }}
+        >
+          <div class="picker">
+            {#each reactionChoices as key (key)}
+              <button onclick={() => react(key)}>{key}</button>
+            {/each}
+            <button class="more" class:on={anyEmoji} onclick={() => (anyEmoji = !anyEmoji)} aria-label={tr("Other reaction")} title={tr("Other reaction")} aria-expanded={anyEmoji}><Plus size={20} /></button>
+          </div>
+          {#if anyEmoji}<div class="any-emoji"><EmojiPicker onPick={react} /></div>{/if}
         </div>
       {/if}
     </div>
@@ -732,7 +808,7 @@
         <strong>{trn(t.replies, "{n} reply", "{n} replies")}</strong>
         {#if t.latest_sender}
           <Avatar name={t.latest_sender} mxc={t.latest_avatar} size={16} />
-          <span>{t.latest_text}</span>
+          <span>{isUp(t.latest_timestamp) ? tr("Expired message") : t.latest_text ? coreText(t.latest_text) : ""}</span>
         {/if}
       </button>
     {/if}
@@ -741,18 +817,22 @@
       <span class="when" transition:slide={{ duration: 140 }}>{messageStamp(msg.timestamp)}</span>
     {/if}
 
-    {#if msg.send_state === "failed" && msg.identity_changed.length}
-      <span class="status error">
-        {tr("Not sent: {names} reset their encryption (new device or lost keys). Make sure it's really them. ·", { names: changedNames })}
-        <button class="status-action" disabled={retrying} onclick={retry}>{retrying ? tr("Sending…") : tr("Send anyway")}</button> ·
-        <button class="status-action" onclick={onDelete}>{tr("Delete")}</button>
-      </span>
-    {:else if msg.send_state === "failed"}
-      <span class="status error">
-        {tr("Not sent ·")}
-        <button class="status-action" disabled={retrying} onclick={retry}>{retrying ? tr("Retrying…") : tr("Retry")}</button> ·
-        <button class="status-action" onclick={onDelete}>{tr("Delete")}</button>
-      </span>
+    {#if msg.send_state === "failed"}
+      <div class="status error" role="status">
+        {#if msg.identity_changed.length}
+          {tr("Not sent: {names} reset their encryption (new device or lost keys). Make sure it's really them.", { names: changedNames })}
+        {:else}{failure ?? tr("Not sent")}{/if}
+        <div class="status-actions">
+          {#if msg.identity_changed.length}
+            <button disabled={retrying} onclick={retry}>{retrying ? tr("Sending…") : tr("Send anyway")}</button>
+          {:else if msg.send_error?.kind !== "too_large"}
+            <button disabled={retrying} onclick={retry}>{retrying ? tr("Retrying…") : tr("Retry")}</button>
+          {/if}
+          <button onclick={onDelete}>{tr("Delete")}</button>
+        </div>
+      </div>
+    {:else if waiting}
+      <span class="status waiting" transition:fade={{ duration: 150 }}><Clock size={12} />{connection.status === "offline" ? tr("Waiting for network…") : tr("Waiting to send")}</span>
     {/if}
 
     {#if seenBy.length}
@@ -760,8 +840,8 @@
         class="seen"
         onclick={() => onSeen?.()}
         disabled={!onSeen}
-        title={tr("Seen by {value}", { value: seenBy.map((r) => r.name).join(', ') })}
-        aria-label={tr("Seen by {value}", { value: seenBy.map((r) => r.name).join(', ') })}
+        title={seenNames}
+        aria-label={seenNames}
       >
         {#each seenBy.slice(0, 5) as r, i (r.user_id ?? `${r.name}|${i}`)}
           <span in:scale={{ duration: 200, start: 0.4 }}><Avatar name={r.name} mxc={r.avatar} size={14} /></span>
@@ -850,6 +930,8 @@
     background: var(--bubble, var(--accent));
     background-attachment: fixed;
     color: white;
+    /* Some themes start very light (mint, aqua, gold): a soft edge keeps white readable. */
+    text-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
   }
   /* Phones drawn edge to edge (iPhone, Android app): no screen-fixed background (iOS WebKit
    * drew bubbles without colour at times; the Android WebView sized it to the screen or to the
@@ -872,6 +954,10 @@
     background: none;
     font-size: 2.6rem;
     line-height: 1.15;
+  }
+  .bubble.big,
+  .bubble.muted {
+    text-shadow: none;
   }
   .bubble.muted {
     background: transparent;
@@ -1096,22 +1182,31 @@
   .actions > button:hover {
     color: var(--text);
   }
-  .picker {
-    position: absolute;
-    bottom: calc(100% + 6px);
-    left: 0;
-    z-index: 5;
+  /* The reaction bar, with the full emoji picker on its far side (lib/beside.ts places it). */
+  .react {
+    position: fixed;
+    z-index: 6;
     display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    max-height: calc(var(--app-height, 100dvh) - 16px);
+  }
+  .react:global(.above) {
+    flex-direction: column-reverse;
+  }
+  .own .react {
+    align-items: flex-end;
+  }
+  .picker {
+    display: flex;
+    flex: none;
     gap: 2px;
     padding: 4px;
     border: 1px solid var(--border);
     border-radius: 999px;
     background: var(--surface-2);
     box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
-  }
-  .own .picker {
-    left: auto;
-    right: 0;
   }
   .picker button {
     width: 36px;
@@ -1140,25 +1235,17 @@
     color: #fff;
   }
   .any-emoji {
-    position: absolute;
-    bottom: calc(100% + 54px);
-    left: 0;
-    z-index: 5;
+    display: flex;
+    flex-direction: column;
     width: min(340px, 86vw);
+    min-height: 0;
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: 16px;
     box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
   }
-  .any-emoji.below {
-    top: calc(100% + 6px);
-    bottom: auto;
-  }
-  .own .any-emoji {
-    left: auto;
-    right: 0;
-  }
   .any-emoji :global(.picker) {
+    min-height: 0;
     border-top: none;
   }
 
@@ -1179,7 +1266,7 @@
   }
   .thread strong {
     flex: none;
-    color: var(--accent-b, var(--text));
+    color: var(--accent-b-text, var(--text));
   }
   .thread span {
     min-width: 0;
@@ -1224,15 +1311,43 @@
   .status.error {
     color: var(--danger);
   }
-  .status-action {
-    padding: 0;
-    border: none;
-    background: none;
-    color: inherit;
+  .own .status {
+    text-align: right;
+  }
+  .status.waiting {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+  }
+  .status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 4px 0 2px;
+  }
+  .own .status-actions {
+    justify-content: flex-end;
+  }
+  .status-actions button {
+    min-height: 32px;
+    padding: 4px 14px;
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--danger);
     font: inherit;
     font-weight: 600;
-    text-decoration: underline;
     cursor: pointer;
+  }
+  .status-actions button:hover {
+    background: var(--surface-hover);
+  }
+  @media (pointer: coarse) {
+    .status-actions button {
+      min-height: 40px;
+      padding: 4px 18px;
+    }
   }
   .bubble.bare {
     padding: 0;
@@ -1309,7 +1424,7 @@
     gap: 6px;
   }
   .file-icon.live {
-    color: #31d158;
+    color: var(--ok);
   }
   .stop-live {
     align-self: flex-start;
@@ -1359,6 +1474,14 @@
   .file-meta small {
     opacity: 0.75;
   }
+  /* On our own coloured bubble the accent (or the green) can't be seen: like the text there. */
+  .own .file-icon,
+  .own .file-icon.live {
+    color: inherit;
+  }
+  .own .file-meta small {
+    opacity: 0.95;
+  }
   .actions.open {
     opacity: 1;
   }
@@ -1369,7 +1492,6 @@
     }
   }
   /* A chat theme makes the surfaces see-through for its panels; these float over messages. */
-  :global(.chat-pane.scenic) .menu,
   :global(.chat-pane.scenic) .picker,
   :global(.chat-pane.scenic) .any-emoji,
   :global(.chat-pane.scenic) .actions > button {
@@ -1377,41 +1499,6 @@
     --surface-2: #1c2029;
     --surface-hover: #2a2f3b;
     --border: #2c3240;
-  }
-  .menu {
-    position: absolute;
-    bottom: calc(100% + 6px);
-    left: 0;
-    z-index: 6;
-    display: flex;
-    flex-direction: column;
-    min-width: 170px;
-    padding: 6px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--surface-2);
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
-  }
-  .own .menu {
-    left: auto;
-    right: 0;
-  }
-  .menu button {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border: none;
-    border-radius: 8px;
-    background: none;
-    text-align: left;
-    cursor: pointer;
-  }
-  .menu button:hover {
-    background: var(--surface-hover);
-  }
-  .menu .danger {
-    color: var(--danger);
   }
   .when {
     padding: 2px 6px 4px;
@@ -1487,6 +1574,35 @@
   }
   .wide .bubble.big {
     padding: 0;
+  }
+  /* No bubble to outline: a tinted row with a bar on its left. */
+  .row.wide.mentioned {
+    background: color-mix(in srgb, var(--accent-b) 10%, transparent);
+    box-shadow: inset 3px 0 var(--accent-b);
+  }
+  .row.wide.unsent {
+    background: color-mix(in srgb, var(--danger) 9%, transparent);
+    box-shadow: inset 3px 0 var(--danger);
+  }
+  .wide .bubble.failed {
+    outline: none;
+  }
+  /* Everything starts on the same line as the text. */
+  .wide .bubble.has-media:not(.bare) {
+    padding: 0;
+  }
+  .wide .bubble.has-media:not(.bare) .quote {
+    width: 100%;
+    margin: 0 0 6px;
+  }
+  .wide .text.caption {
+    padding: 6px 0 2px;
+  }
+  .wide .view-once {
+    padding: 6px 14px 6px 0;
+  }
+  .wide .status {
+    margin-left: 0;
   }
   /* No bubble edge to tuck under: reactions go below the message, not over its text. */
   .wide .reactions {
@@ -1630,7 +1746,7 @@
     font-weight: 600;
     text-decoration: none;
   }
-  .bubble.mentions-me {
+  .row:not(.wide) .bubble.mentions-me {
     box-shadow: 0 0 0 2px var(--accent-b);
   }
   /* Tap anywhere else to close the open menu. */

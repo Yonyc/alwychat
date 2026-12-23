@@ -8,6 +8,9 @@
   import { messageStamp } from "$lib/format";
   import Avatar from "./Avatar.svelte";
   import { portal } from "$lib/portal";
+  import { focusTrap } from "$lib/focusTrap";
+  import { pullToClose } from "$lib/pullToClose";
+  import { nameInChat } from "$lib/nickname";
 
   let {
     readers,
@@ -22,76 +25,28 @@
     sections?: { label: string; readers: Reader[] }[] | null;
   } = $props();
   $effect(() => onBack(onClose));
-
-  // ── Pull down to close: on a phone, a swipe down while the list is at its top drags the
-  // sheet (let go past 90 px = closed); with a mouse, scrolling up past the top does it. ──
-  let list = $state<HTMLUListElement>();
-  let sheet = $state<HTMLDivElement>();
-  let drag = $state(0);
-  $effect(() => {
-    const el = sheet;
-    if (!el) return;
-    let startY: number | null = null;
-    const atTop = () => (list?.scrollTop ?? 0) <= 0;
-    const start = (e: TouchEvent) => (startY = atTop() ? e.touches[0].clientY : null);
-    const move = (e: TouchEvent) => {
-      if (startY === null) return;
-      const dy = e.touches[0].clientY - startY;
-      if (dy <= 0 || !atTop()) return void (drag = 0);
-      e.preventDefault();
-      drag = dy;
-    };
-    const end = () => {
-      if (drag > 90) onClose();
-      drag = 0;
-      startY = null;
-    };
-    let pulled = 0;
-    let idle: ReturnType<typeof setTimeout> | undefined;
-    const wheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0 || !atTop()) return void (pulled = 0);
-      pulled -= e.deltaY;
-      clearTimeout(idle);
-      idle = setTimeout(() => (pulled = 0), 400);
-      if (pulled > 300) onClose();
-    };
-    el.addEventListener("touchstart", start, { passive: true });
-    el.addEventListener("touchmove", move, { passive: false });
-    el.addEventListener("touchend", end);
-    el.addEventListener("touchcancel", end);
-    el.addEventListener("wheel", wheel, { passive: true });
-    return () => {
-      clearTimeout(idle);
-      el.removeEventListener("touchstart", start);
-      el.removeEventListener("touchmove", move);
-      el.removeEventListener("touchend", end);
-      el.removeEventListener("touchcancel", end);
-      el.removeEventListener("wheel", wheel);
-    };
-  });
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" use:portal transition:fade={{ duration: 140 }} onclick={onClose}></div>
 <div
   class="sheet"
-  class:dragging={drag > 0}
-  bind:this={sheet}
-  style:--drag="{drag}px"
   use:portal
+  use:focusTrap
+  use:pullToClose={{ onClose }}
   role="dialog"
   aria-label={title}
   transition:fly={{ y: 40, duration: 200 }}
 >
   <div class="grip"></div>
   <h2>{title} <span>{readers.length}</span></h2>
-  <ul bind:this={list}>
+  <ul>
     {#each sections ?? [{ label: "", readers }] as group, g (g)}
       {#if group.label}<li class="section"><strong>{group.label}</strong><span>{group.readers.length}</span></li>{/if}
       {#each group.readers as r, i (r.user_id ?? `${r.name}|${i}`)}
         <li>
-          <Avatar name={r.name} mxc={r.avatar} size={36} />
-          <span class="who"><strong>{r.name}</strong><small>{r.user_id}</small></span>
+          <Avatar name={nameInChat(r.user_id, r.name)} mxc={r.avatar} size={36} />
+          <span class="who"><strong>{nameInChat(r.user_id, r.name)}</strong><small>{r.user_id}</small></span>
           {#if r.ts}<span class="when">{messageStamp(r.ts)}</span>{/if}
         </li>
       {/each}
@@ -114,15 +69,16 @@
     display: flex;
     flex-direction: column;
     width: min(480px, 100%);
-    max-height: 70vh;
+    max-height: min(70vh, calc(var(--app-height, 100dvh) - 16px));
     padding: 8px 12px calc(14px + var(--safe-bottom));
+    border-top: 1px solid var(--border);
     border-radius: 22px 22px 0 0;
     background: var(--surface);
     box-shadow: 0 -12px 40px rgb(0 0 0 / 0.4);
     translate: -50% var(--drag, 0px);
     transition: translate 0.18s var(--ease);
   }
-  .sheet.dragging {
+  .sheet:global(.dragging) {
     transition: none;
   }
   /* A computer: a card in the middle rather than a sheet from the bottom. */
@@ -130,6 +86,7 @@
     .sheet {
       top: 50%;
       bottom: auto;
+      border: 1px solid var(--border);
       border-radius: 18px;
       translate: -50% -50%;
     }

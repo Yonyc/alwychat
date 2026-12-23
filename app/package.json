@@ -23,6 +23,7 @@
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "livekit-client": "^2.23.0",
+    "mediabunny": "^1.66.8",
     "twemoji-colr-font": "15.0.3"
   },
   "devDependencies": {

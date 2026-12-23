@@ -1,16 +1,17 @@
 // Right-click menus shared by several places (stores/menu.svelte.ts draws them).
 
 import { tr } from "$lib/i18n/index.svelte";
-import { fileAction, openDm, openExternal, type SearchHit, type SharedItem } from "$lib/backend";
+import { openDm, openExternal, type SearchHit, type SharedItem } from "$lib/backend";
 import { contextMenu, type MenuEntry } from "$lib/stores/menu.svelte";
 import { call } from "$lib/stores/call.svelte";
 import { nav } from "$lib/stores/nav.svelte";
 import { eventMediaUrl } from "$lib/media";
-import { saveToGallery } from "$lib/save";
+import { runFileAction, saveToGallery } from "$lib/save";
 import UserRound from "@lucide/svelte/icons/user-round";
 import MessageCircle from "@lucide/svelte/icons/message-circle";
 import AtSign from "@lucide/svelte/icons/at-sign";
 import Copy from "@lucide/svelte/icons/copy";
+import Flag from "@lucide/svelte/icons/flag";
 import Download from "@lucide/svelte/icons/download";
 import Forward from "@lucide/svelte/icons/forward";
 import MessageSquare from "@lucide/svelte/icons/message-square";
@@ -23,7 +24,7 @@ import FolderOpen from "@lucide/svelte/icons/folder-open";
 export function personMenu(
   event: MouseEvent,
   person: { userId: string; name: string },
-  opts: { onMention?: () => void; isMe?: boolean; extra?: MenuEntry[] } = {},
+  opts: { onMention?: () => void; isMe?: boolean; roomId?: string; extra?: MenuEntry[] } = {},
 ) {
   contextMenu.show(
     event,
@@ -38,6 +39,12 @@ export function personMenu(
       ...(opts.extra ?? []),
       "-",
       { label: tr("Copy user ID"), icon: Copy, run: () => contextMenu.copy(person.userId) },
+      !opts.isMe && {
+        label: tr("Report…"),
+        icon: Flag,
+        danger: true,
+        run: () => void (contextMenu.reporting = { ...person, roomId: opts.roomId ?? null }),
+      },
     ],
     person.name,
   );
@@ -64,9 +71,9 @@ export function sharedItemMenu(event: MouseEvent, roomId: string, item: SharedIt
   const entries: MenuEntry[] = [
     item.url && { label: tr("Open link"), icon: ExternalLink, run: () => openExternal(item.url!) },
     item.url && { label: tr("Copy link"), icon: Link, run: () => contextMenu.copy(item.url!) },
-    file && { label: tr("Open"), icon: FolderOpen, run: () => fileAction(item.media!, "open") },
+    file && { label: tr("Open"), icon: FolderOpen, run: () => runFileAction(item.media!, "open") },
     visual && { label: tr("Save"), icon: Download, run: () => saveToGallery([item.media!]) },
-    file && { label: tr("Save"), icon: Download, run: () => fileAction(item.media!, "downloads") },
+    file && { label: tr("Save"), icon: Download, run: () => runFileAction(item.media!, "downloads") },
     item.media && item.kind === "image" && { label: tr("Copy photo"), icon: ImageIcon, run: () => copyImage(item.media!) },
     "-",
     { label: tr("Forward"), icon: Forward, run: () => contextMenu.forward(roomId, [item.event_id]) },
@@ -82,7 +89,7 @@ export function searchHitMenu(event: MouseEvent, hit: SearchHit, onShow: () => v
   contextMenu.show(event, [
     { label: tr("Show in chat"), icon: MessageSquare, run: onShow },
     visual && { label: tr("Save"), icon: Download, run: () => saveToGallery([hit.media!]) },
-    file && { label: tr("Save"), icon: Download, run: () => fileAction(hit.media!, "downloads") },
+    file && { label: tr("Save"), icon: Download, run: () => runFileAction(hit.media!, "downloads") },
     hit.media && hit.kind === "image" && { label: tr("Copy photo"), icon: ImageIcon, run: () => copyImage(hit.media!) },
     { label: tr("Forward"), icon: Forward, run: () => contextMenu.forward(hit.room_id, [hit.event_id]) },
     "-",

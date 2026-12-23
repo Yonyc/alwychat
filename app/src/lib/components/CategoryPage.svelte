@@ -3,6 +3,9 @@
   // chats it holds. Moving a chat = listing it in the category instead of the space.
   import { tr } from "$lib/i18n/index.svelte";
   import { addToSpace, leaveRoom, removeFromSpace, setRoomName, type SpaceCategory, type SpaceChild } from "$lib/backend";
+  import { confirm } from "$lib/stores/confirm.svelte";
+  import { friendlyError } from "$lib/errors";
+  import { contextMenu } from "$lib/stores/menu.svelte";
   import Page from "./Page.svelte";
   import { untrack } from "svelte";
   import Avatar from "./Avatar.svelte";
@@ -24,27 +27,33 @@
 
   let name = $state(untrack(() => category.name));
   let busy = $state<string | null>(null);
-  let error = $state<string | null>(null);
+
+  /** Seen wherever the page is scrolled to. */
+  const fail = (e: unknown) => contextMenu.flash(friendlyError(e));
 
   async function rename() {
     if (!name.trim() || name.trim() === category.name) return;
     busy = "name";
-    error = null;
     try {
       await setRoomName(category.id, name);
       onChanged();
     } catch (e) {
-      error = String(e);
+      fail(e);
     } finally {
       busy = null;
     }
   }
 
-  let confirmDelete = $state(false);
   /** Its chats go back to the space first; then it's taken out of the space and left. */
   async function remove() {
+    const sure = await confirm.ask({
+      title: tr("Delete the category {name}?", { name: category.name }),
+      text: tr("Its chats go back to the space; nothing is deleted from them."),
+      action: tr("Delete category"),
+      danger: true,
+    });
+    if (sure !== true) return;
     busy = "delete";
-    error = null;
     try {
       for (const chat of category.children) {
         await addToSpace(spaceId, chat.id);
@@ -55,7 +64,7 @@
       onChanged();
       onClose();
     } catch (e) {
-      error = String(e);
+      fail(e);
     } finally {
       busy = null;
     }
@@ -64,7 +73,6 @@
   /** Into the category (out of the space's own list), or back out. */
   async function move(chat: SpaceChild, into: boolean) {
     busy = chat.id;
-    error = null;
     try {
       if (into) {
         await addToSpace(category.id, chat.id);
@@ -75,7 +83,7 @@
       }
       onChanged();
     } catch (e) {
-      error = String(e);
+      fail(e);
     } finally {
       busy = null;
     }
@@ -87,7 +95,6 @@
     <input class="m-input" bind:value={name} maxlength="60" placeholder={tr("Category name")} />
     <button class="m-btn" disabled={busy === "name" || !name.trim() || name.trim() === category.name}>{tr("Rename")}</button>
   </form>
-  {#if error}<p class="m-error">{error}</p>{/if}
 
   <h3 class="m-section">{tr("In this category")}</h3>
   {#each category.children.filter((c) => !c.is_space) as chat (chat.id)}
@@ -112,15 +119,8 @@
   {/each}
 
   <h3 class="m-section">{tr("Delete")}</h3>
-  {#if confirmDelete}
-    <p class="m-hint">{tr("Its chats go back to the space; nothing is deleted from them.")}</p>
-    <div class="buttons">
-      <button class="m-btn" onclick={() => (confirmDelete = false)}>{tr("Cancel")}</button>
-      <button class="m-btn danger" disabled={busy === "delete"} onclick={remove}>{busy === "delete" ? tr("Deleting…") : tr("Delete category")}</button>
-    </div>
-  {:else}
-    <button class="m-btn danger" onclick={() => (confirmDelete = true)}>{tr("Delete category")}</button>
-  {/if}
+  <p class="m-hint">{tr("Its chats go back to the space; nothing is deleted from them.")}</p>
+  <button class="m-btn danger" disabled={busy === "delete"} onclick={remove}>{busy === "delete" ? tr("Deleting…") : tr("Delete category")}</button>
 </Page>
 
 <style>
@@ -136,13 +136,6 @@
     align-items: center;
     gap: 12px;
     padding: 6px 4px;
-  }
-  .buttons {
-    display: flex;
-    gap: 8px;
-  }
-  .danger {
-    color: var(--danger);
   }
   .name {
     flex: 1;

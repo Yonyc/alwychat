@@ -1,16 +1,29 @@
 <script lang="ts">
-  import { tr } from "$lib/i18n/index.svelte";
+  import { tr, trc } from "$lib/i18n/index.svelte";
   import Check from "@lucide/svelte/icons/check";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import type { Folder, RoomSummary } from "$lib/backend";
   import { untrack } from "svelte";
   import { chatList } from "$lib/stores/chatList.svelte";
   import { spaces } from "$lib/stores/spaces.svelte";
+  import { saved } from "$lib/stores/saved.svelte";
+  import { confirm } from "$lib/stores/confirm.svelte";
+  import { friendlyError } from "$lib/errors";
+  import { matches } from "$lib/fold";
   import Avatar from "./Avatar.svelte";
   import Page from "./Page.svelte";
 
   /** Create a folder (`folder` null) or edit one. Saved on "Save" (synced to our devices). */
-  let { folder = null, onClose }: { folder?: Folder | null; onClose: () => void } = $props();
+  let {
+    folder = null,
+    onClose,
+    onSaved,
+  }: {
+    folder?: Folder | null;
+    onClose: () => void;
+    /** Saved (before closing): the chat list shows it. */
+    onSaved?: (folderId: string) => void;
+  } = $props();
 
   const blank = (): Folder => ({
     id: crypto.randomUUID(),
@@ -24,6 +37,8 @@
   });
   // An editable copy, taken once when the page opens.
   let draft = $state<Folder>(untrack(() => (folder ? structuredClone($state.snapshot(folder)) : blank())));
+  const before = untrack(() => JSON.stringify($state.snapshot(draft)));
+  const changed = $derived(JSON.stringify(draft) !== before);
   let query = $state("");
   let error = $state<string | null>(null);
   let saving = $state(false);
@@ -41,10 +56,11 @@
     else if (!on && !byType(r)) draft.rooms.push(r.id);
   }
 
+  const nameOf = (r: RoomSummary) => saved.title(r.id, r.name);
+
   // Chats already in the folder first, then the rest; both in the chat list's order.
   const rooms = $derived.by(() => {
-    const q = query.trim().toLocaleLowerCase();
-    const list = chatList.rooms.filter((r) => !q || r.name.toLocaleLowerCase().includes(q));
+    const list = chatList.rooms.filter((r) => !r.is_space && !r.is_invite && matches(query, nameOf(r)));
     return [...list.filter(included), ...list.filter((r) => !included(r))];
   });
   const count = $derived(chatList.rooms.filter(included).length);
@@ -55,27 +71,51 @@
     saving = true;
     try {
       await spaces.saveFolder({ ...$state.snapshot(draft), name: draft.name.trim() });
+      onSaved?.(draft.id);
       onClose();
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       saving = false;
     }
   }
 
+  /** ← or back: changes are only kept with Save. */
+  export async function leave() {
+    if (!changed) return onClose();
+    const answer = await confirm.ask(
+      valid
+        ? {
+            title: tr("Save your changes to this folder?"),
+            action: tr("Save"),
+            other: tr("Don't save"),
+          }
+        : { title: tr("Leave without saving this folder?"), action: tr("Leave"), danger: true },
+    );
+    if (answer === "other" || (answer === true && !valid)) onClose();
+    else if (answer === true) await save();
+  }
+
   async function remove() {
     if (!folder) return;
+    const sure = await confirm.ask({
+      title: tr("Delete the folder {name}?", { name: folder.name }),
+      text: tr("The chats in it aren't deleted. The folder disappears on all your devices."),
+      action: tr("Delete folder"),
+      danger: true,
+    });
+    if (sure !== true) return;
     try {
       await spaces.deleteFolder(folder.id);
       onClose();
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 </script>
 
-<Page title={folder ? tr("Edit folder") : tr("New folder")} {onClose}>
-  <input class="name" placeholder={tr("Folder name")} maxlength="40" bind:value={draft.name} />
+<Page title={folder ? tr("Edit folder") : tr("New folder")} onClose={leave}>
+  <input class="name" placeholder={tr("Folder name")} aria-label={tr("Folder name")} maxlength="40" bind:value={draft.name} />
 
   <h3 class="section">{tr("Include")}</h3>
   <label class="toggle">
@@ -86,6 +126,7 @@
     <span><strong>{tr("All groups")}</strong><small>{tr("Chats inside spaces only if they show in Chats")}</small></span>
     <input type="checkbox" role="switch" bind:checked={draft.groups} />
   </label>
+  <h3 class="section">{trc("folder", "Filter")}</h3>
   <label class="toggle">
     <span><strong>{tr("Only unread")}</strong><small>{tr("Chats leave the folder once read")}</small></span>
     <input type="checkbox" role="switch" bind:checked={draft.unread_only} />
@@ -96,22 +137,28 @@
   </label>
 
   <h3 class="section">{tr("Chats")} <small>{tr("{count} in this folder", { count: count })}</small></h3>
-  <input class="filter" type="search" placeholder={tr("Find a chat")} bind:value={query} />
+  <input class="filter" type="search" placeholder={tr("Find a chat")} aria-label={tr("Find a chat")} bind:value={query} />
   <ul class="rooms">
     {#each rooms as r (r.id)}
       {@const on = included(r)}
+      {@const place = spaces.placeOf(r.id)}
       <li>
         <button class:on onclick={() => toggle(r)} aria-pressed={on}>
-          <Avatar name={r.name} mxc={r.avatar} size={36} />
-          <span class="room-name">{r.name}</span>
+          <Avatar name={r.name} mxc={r.avatar} size={36} saved={saved.is(r.id)} />
+          <span class="room-name">{nameOf(r)}{#if place}<small>{" · "}{place}</small>{/if}</span>
           <span class="mark">{#if on}<Check size={16} />{/if}</span>
         </button>
       </li>
+    {:else}
+      <li><small>{tr("No chats match your search")}</small></li>
     {/each}
   </ul>
 
-  {#if error}<p class="error">{error}</p>{/if}
   <div class="buttons">
+    {#if error}<p class="error">{error}</p>
+    {:else if !valid && changed}
+      <p class="why">{count ? tr("Give the folder a name to save it.") : tr("Choose at least one chat, or turn on All 1:1 chats or All groups.")}</p>
+    {/if}
     {#if folder}
       <button class="delete" onclick={remove}><Trash2 size={18} />{tr("Delete folder")}</button>
     {/if}
@@ -206,6 +253,7 @@
     position: sticky;
     bottom: 0;
     display: flex;
+    flex-wrap: wrap;
     gap: 10px;
     padding: 14px 0 6px;
     background: var(--bg);
@@ -234,6 +282,13 @@
   .delete {
     background: var(--surface);
     color: var(--danger);
+  }
+  .error,
+  .why {
+    width: 100%;
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.9rem;
   }
   .error {
     color: var(--danger);

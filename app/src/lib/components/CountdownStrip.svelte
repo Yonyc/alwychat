@@ -1,8 +1,10 @@
 <script lang="ts">
   // The chat's shared dates under its header: one at a time (today's first, then the nearest
-  // coming up); a tap shows the next one. Messenger-ish pill, celebratory on the day itself.
+  // coming up); a tap shows the next one, a right-click or long-press opens the list.
+  // Messenger-ish pill, celebratory on the day itself.
   import type { Countdown } from "$lib/backend";
   import { ordered, today } from "$lib/countdown";
+  import { tr } from "$lib/i18n/index.svelte";
   import { fade } from "svelte/transition";
 
   let { items, onManage }: { items: Countdown[]; onManage: () => void } = $props();
@@ -13,16 +15,22 @@
     const t = setInterval(() => (day = today()), 60_000);
     return () => clearInterval(t);
   });
-  const list = $derived(ordered(items, day));
+  const list = $derived(ordered(items, day).filter((d) => !d.view.over));
   let index = $state(0);
   const shown = $derived(list.length ? list[index % list.length] : null);
 </script>
 
 {#if shown}
   <div class="strip countdown-strip" class:party={shown.view.isToday} transition:fade={{ duration: 150 }}>
-    <button class="main" onclick={() => (list.length > 1 ? index++ : onManage())}>
+    <button
+      class="main"
+      title={tr("{title} · {when}", { title: shown.view.title, when: shown.view.when })}
+      onclick={() => (list.length > 1 ? index++ : onManage())}
+      oncontextmenu={(e) => (e.preventDefault(), onManage())}
+    >
       <span class="emoji">{shown.view.emoji}</span>
-      <span class="text">{shown.view.text}</span>
+      <span class="text">{shown.view.title}</span>
+      <span class="when">· {shown.view.when}</span>
       {#if list.length > 1}<span class="count">{(index % list.length) + 1}/{list.length}</span>{/if}
     </button>
   </div>
@@ -59,9 +67,17 @@
   .text {
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  /* The useful part: never cut, the title gives way. */
+  .when {
+    flex: none;
+    margin-left: -3px;
     white-space: nowrap;
   }
   .count {
+    flex: none;
     font-size: 0.72rem;
     opacity: 0.7;
   }

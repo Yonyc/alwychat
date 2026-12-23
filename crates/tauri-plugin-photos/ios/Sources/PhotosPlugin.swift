@@ -34,6 +34,16 @@ struct DonateArgs: Decodable {
   let avatar: String?
 }
 
+struct ViewerRotationArgs: Decodable {
+  /// A photo, a video or a call fills the screen: it may turn sideways.
+  let on: Bool
+}
+
+struct SetBarsArgs: Decodable {
+  /// Dark status bar text (a light background under it).
+  let light: Bool
+}
+
 struct CaptureArgs: Decodable {
   /// "photo" or "video".
   let kind: String
@@ -51,6 +61,27 @@ class PhotosPlugin: Plugin {
   override func load(webview: WKWebView) {
     KeyboardBar.hide(in: webview)
     keyboard = KeyboardFit(webview: webview)
+    DispatchQueue.main.async {
+      ScreenLook.turns(false, in: self.manager.viewController)
+    }
+  }
+
+  /// iPhones stay upright except while a photo, a video or a call is on screen (`on`).
+  @objc public func viewerRotation(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(ViewerRotationArgs.self)
+    DispatchQueue.main.async {
+      ScreenLook.turns(args.on, in: self.manager.viewController)
+      invoke.resolve()
+    }
+  }
+
+  /// The status bar's text (clock, battery): dark over a light screen, else light.
+  @objc public func setBars(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(SetBarsArgs.self)
+    DispatchQueue.main.async {
+      ScreenLook.statusBar(darkText: args.light, in: self.manager.viewController)
+      invoke.resolve()
+    }
   }
 
   /// Opens the system's photo or file picker and copies what was chosen into `dir`:
@@ -412,6 +443,45 @@ enum KeyboardBar {
       cls = sub
     }
     if let cls { object_setClass(content, cls) }
+  }
+}
+
+/// Which way the app may turn, and the status bar's text colour: both are the view controller's
+/// to say (tao's `TaoUIViewController`).
+enum ScreenLook {
+  /// iPhones: every way but upside down while `free`, else upright. iPads turn as they like.
+  static func turns(_ free: Bool, in controller: UIViewController?) {
+    // tao's own setter (vendor/tao, ios/view.rs); without it, everything turns as before.
+    guard
+      UIDevice.current.userInterfaceIdiom == .phone, let controller,
+      controller.responds(to: NSSelectorFromString("setSupportedInterfaceOrientations:"))
+    else { return }
+    let mask: UIInterfaceOrientationMask = free ? .allButUpsideDown : .portrait
+    controller.setValue(NSNumber(value: mask.rawValue), forKey: "supportedInterfaceOrientations")
+    if #available(iOS 16.0, *) {
+      controller.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+  }
+
+  private static var darkText = false
+  /// The controller's class was given its answer.
+  private static var answers = false
+
+  /// tao's controller doesn't say which text it wants, so iOS follows the phone's light or dark
+  /// mode, not the app's: it is given an answer here (once, the way KeyboardBar does it).
+  static func statusBar(darkText dark: Bool, in controller: UIViewController?) {
+    guard let controller else { return }
+    darkText = dark
+    let selector = #selector(getter: UIViewController.preferredStatusBarStyle)
+    if !answers, let method = class_getInstanceMethod(UIViewController.self, selector) {
+      answers = true
+      let style: @convention(block) (AnyObject) -> Int = { _ in
+        (darkText ? UIStatusBarStyle.darkContent : UIStatusBarStyle.lightContent).rawValue
+      }
+      class_addMethod(
+        type(of: controller), selector, imp_implementationWithBlock(style), method_getTypeEncoding(method))
+    }
+    controller.setNeedsStatusBarAppearanceUpdate()
   }
 }
 

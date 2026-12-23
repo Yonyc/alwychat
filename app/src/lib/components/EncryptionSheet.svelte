@@ -15,6 +15,12 @@
     verifyThisDevice,
   } from "$lib/backend";
   import { encryption } from "$lib/stores/encryption.svelte";
+  import { onBack } from "$lib/back.svelte";
+  import { friendlyError, stoppedReason } from "$lib/errors";
+  import { focusTrap } from "$lib/focusTrap";
+  import { verificationEmojiName } from "$lib/verificationEmoji";
+  import DevicesPage from "./DevicesPage.svelte";
+  import X from "@lucide/svelte/icons/x";
   import QrScanner from "./QrScanner.svelte";
   import Smartphone from "@lucide/svelte/icons/smartphone";
   import KeyRound from "@lucide/svelte/icons/key-round";
@@ -23,15 +29,17 @@
 
   let scanning = $state(false);
 
-  type Mode = "choose" | "key" | "fresh" | "approve";
+  type Mode = "choose" | "key" | "fresh" | "approve" | "stranger" | "devices";
 
-  let mode = $state<Mode>("choose");
+  let mode = $state<Mode>(encryption.sheetOnKey ? "key" : "choose");
+  encryption.sheetOnKey = false;
   let key = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
 
   const v = $derived(encryption.verification);
   const status = $derived(encryption.status);
+  const withDevice = $derived(!!status?.can_verify_with_device);
   /** A verification is on screen (anything but a finished/idle one). */
   const verifying = $derived(!!v && v.state !== "cancelled" && v.state !== "done");
 
@@ -41,7 +49,7 @@
     try {
       await action();
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = false;
     }
@@ -49,11 +57,16 @@
 
   async function submitKey(event: SubmitEvent) {
     event.preventDefault();
+    const typed = key.replace(/\s+/g, "");
     await run(async () => {
       await recover(key);
       key = "";
       mode = "choose";
     });
+    // A hint only: a passphrase (other apps have those) can be any length.
+    if (error === friendlyError("secret storage key") && /^E[st]/i.test(typed) && typed.length < 48) {
+      error += ` ${tr("It looks incomplete: a recovery key is 12 groups of 4 characters.")}`;
+    }
   }
 
   /** "Start fresh": the server's approval page, once asked for. */
@@ -63,8 +76,9 @@
   async function startFresh() {
     await run(async () => {
       approvalUrl = await beginIdentityReset();
-      // No approval needed: already done (the status turns verified).
-      mode = approvalUrl ? "approve" : "choose";
+      if (approvalUrl) mode = "approve";
+      // No approval needed: already done.
+      else finished();
     });
   }
   /** Opened from the click itself (browsers block pages opened later), then waits for the
@@ -75,7 +89,59 @@
     waiting = true;
     await run(finishIdentityReset);
     waiting = false;
-    if (!error) mode = "choose";
+    if (!error) finished();
+  }
+
+  /** Started fresh: nothing left to say here (the recovery key screen comes next, and "older
+   * messages will unlock" would be wrong). */
+  function finished() {
+    mode = "choose";
+    close();
+  }
+
+  // The other device never answers: say what to do about it.
+  let slow = $state(false);
+  const asking = $derived(v?.state === "requested");
+  $effect(() => {
+    if (!asking) return;
+    const timer = setTimeout(() => (slow = true), 20_000);
+    return () => {
+      clearTimeout(timer);
+      slow = false;
+    };
+  });
+  /** Then its "cancelled" is no news. */
+  let stoppedByUs = $state(false);
+  /** Give up on the other device; back to the choice, or straight to the key. */
+  function insteadOfDevice() {
+    stoppedByUs = true;
+    cancelVerification().catch(() => {});
+    encryption.verification = null;
+    mode = status?.recovery === "disabled" ? "choose" : "key";
+  }
+
+  /** "It's not me": refuse, then point at the devices list. */
+  function refuse() {
+    if (!encryption.helping) return close();
+    cancelVerification().catch(() => {});
+    encryption.verification = null;
+    mode = "stranger";
+  }
+
+  // Back gesture and Escape: one step back, else like the ✕.
+  $effect(() =>
+    onBack(() => {
+      if (!verifying && (mode === "key" || mode === "fresh") && !busy) {
+        mode = "choose";
+        error = null;
+      } else close();
+    }),
+  );
+  /** A tap beside the sheet closes it, except in the middle of something: it would stop the
+   * verification on both devices. */
+  function outside() {
+    if ((verifying && !asking) || mode === "approve" || busy) return;
+    close();
   }
 
   function close() {
@@ -90,29 +156,51 @@
   }
 </script>
 
+{#if mode === "devices"}
+  <DevicesPage onClose={close} />
+{:else}
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="backdrop" transition:fade={{ duration: 150 }} onclick={close}></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="unlock-title" transition:fly={{ y: 24, duration: 220 }}>
-  <button class="close" onclick={close} aria-label={tr("Close")}>×</button>
+<div class="backdrop" transition:fade={{ duration: 150 }} onclick={outside}></div>
+<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="unlock-title" use:focusTrap transition:fly={{ y: 24, duration: 220 }}>
+  <button class="close" onclick={close} aria-label={tr("Close")} title={tr("Close")}><X size={20} /></button>
 
-  {#if v?.state === "incoming"}
-    <h2 id="unlock-title">{tr("Verification request")}</h2>
-    <p><strong>{v.from}</strong> {tr("wants to verify this device.")}</p>
+  {#if mode === "stranger"}
+    <h2 id="unlock-title">{tr("Refused")}</h2>
+    <p>{tr("Someone else may have your password. Look at the devices signed in to your account, and sign out the one you don't know.")}</p>
+    <div class="buttons">
+      <button class="secondary" onclick={close}>{tr("Close")}</button>
+      <button class="primary" onclick={() => (mode = "devices")}>{tr("See my devices")}</button>
+    </div>
+  {:else if v?.state === "incoming" && encryption.helping}
+    <!-- We'd be letting the other device in: whoever holds it reads everything. -->
+    <h2 id="unlock-title">{tr("Is this you signing in?")}</h2>
+    <p>{tr("{device} wants to read your encrypted messages. Accept only if you're signing in on it right now.", { device: v.from })}</p>
+    <div class="buttons">
+      <button class="secondary" disabled={busy} onclick={refuse}>{tr("It's not me")}</button>
+      <button class="primary" disabled={busy} onclick={() => run(acceptVerification)}>{tr("It's me")}</button>
+    </div>
+  {:else if v?.state === "incoming"}
+    <h2 id="unlock-title">{tr("Confirm this device?")}</h2>
+    <p>{tr("{device} wants to confirm this device.", { device: v.from })}</p>
     <div class="buttons">
       <button class="secondary" onclick={close}>{tr("Decline")}</button>
       <button class="primary" disabled={busy} onclick={() => run(acceptVerification)}>{tr("Accept")}</button>
     </div>
   {:else if v?.state === "requested"}
     <h2 id="unlock-title">{tr("Check your other device")}</h2>
-    <p>{tr("Open Element on a device where you're already signed in and accept the request.")}</p>
+    <p>{tr("Open AlwyChat (or Element) on a device where you're already signed in, and accept the request there.")}</p>
     <div class="spinner"></div>
+    {#if slow}<p class="advice">{tr("Nothing on the other device? Open AlwyChat there and keep it on screen, or go back and ask again.")}</p>{/if}
+    <div class="buttons">
+      <button class="secondary" onclick={insteadOfDevice}>{status?.recovery === "disabled" ? tr("Back") : tr("Use my recovery key instead")}</button>
+    </div>
   {:else if v?.state === "ready"}
     <h2 id="unlock-title">{tr("Getting the emoji ready…")}</h2>
     <div class="spinner"></div>
   {:else if v?.state === "choose"}
-    <h2 id="unlock-title">{tr("Verify with a QR code")}</h2>
+    <h2 id="unlock-title">{tr("Confirm with a QR code")}</h2>
     {#if v.qr}
-      <p>{tr("Scan this code with your other device (in Element: “Scan with this device”).")}</p>
+      <p>{tr("Scan this code with your other device. In Element, it's called “Scan with this device”.")}</p>
       <!-- Our own core's SVG: only the code's squares. -->
       <div class="qr">{@html v.qr}</div>
     {/if}
@@ -135,11 +223,12 @@
   {:else if v?.state === "emojis"}
     <h2 id="unlock-title">{tr("Do these emoji match?")}</h2>
     <p>{tr("Compare them with the ones shown on your other device, in the same order.")}</p>
+    {#if encryption.helping}<p>{tr("Not signing in on another device right now? Then choose “They don't match”.")}</p>{/if}
     <div class="emojis">
       {#each v.emojis as e, i (i)}
         <div class="emoji" in:scale={{ delay: i * 50, duration: 200, start: 0.5 }}>
           <span>{e.symbol}</span>
-          <small>{e.description}</small>
+          <small>{verificationEmojiName(e.description)}</small>
         </div>
       {/each}
     </div>
@@ -153,20 +242,20 @@
   {:else if v?.state === "cancelled" && !encryption.locked}
     <!-- Before "all set": on an already verified device, a stopped verification fell through to
          it and looked like success. -->
-    <h2 id="unlock-title">{tr("Verification stopped")}</h2>
-    <p>{v.reason}</p>
+    <h2 id="unlock-title">{tr("Not confirmed")}</h2>
+    <p>{stoppedReason(v.reason)}</p>
     <div class="buttons">
       <button class="primary" onclick={close}>{tr("Close")}</button>
     </div>
   {:else if v?.state === "done" && encryption.helping}
-    <h2 id="unlock-title">{tr("Verified ✨")}</h2>
-    <p>{tr("Your other device is verified: it can now read your encrypted messages.")}</p>
+    <h2 id="unlock-title">{tr("Confirmed ✨")}</h2>
+    <p>{tr("Your other device is confirmed: it can now read your encrypted messages.")}</p>
     <div class="buttons">
       <button class="primary" onclick={close}>{tr("Done")}</button>
     </div>
   {:else if v?.state === "done" || (status && !encryption.locked && !encryption.backupMissing)}
     <h2 id="unlock-title">{tr("You're all set ✨")}</h2>
-    <p>{tr("This device is verified. Older messages will unlock as their keys arrive.")}</p>
+    <p>{tr("This device is confirmed. Older messages will unlock as their keys arrive.")}</p>
     <div class="buttons">
       <button class="primary" onclick={close}>{tr("Done")}</button>
     </div>
@@ -186,7 +275,7 @@
     </div>
   {:else if mode === "key"}
     <h2 id="unlock-title">{tr("Enter your recovery key")}</h2>
-    <p>{tr("The key (or passphrase) you saved when you set up recovery in Element.")}</p>
+    <p>{tr("The key you saved when you created your account or set up recovery. A recovery passphrase works too.")}</p>
     <form onsubmit={submitKey}>
       <!-- svelte-ignore a11y_autofocus -->
       <textarea
@@ -197,33 +286,35 @@
         spellcheck="false"
         placeholder="EsT1 aBcD …"
         autofocus
+        aria-label={tr("Recovery key")}
       ></textarea>
       <div class="buttons">
-        <button type="button" class="secondary" onclick={() => (mode = "choose")}>{tr("Back")}</button>
+        <button type="button" class="secondary" onclick={() => ((mode = "choose"), (error = null))}>{tr("Back")}</button>
         <button class="primary" disabled={busy || !key.trim()}>{busy ? tr("Unlocking…") : tr("Unlock")}</button>
       </div>
     </form>
   {:else}
     <h2 id="unlock-title">{status?.recovery === "disabled" ? tr("Confirm this device") : tr("Unlock your messages")}</h2>
-    {#if v?.state === "cancelled"}
-      <p class="error">{tr("Verification stopped: {reason}", { reason: v.reason })}</p>
+    {#if v?.state === "cancelled" && !stoppedByUs}
+      <p class="error">{tr("Stopped: {reason}", { reason: stoppedReason(v.reason) })}</p>
     {/if}
     {#if status?.recovery === "disabled"}
-      <p>{tr("Your account has no recovery key, so confirm this device from one where you're already signed in, or start fresh here.")}</p>
+      <p>{withDevice
+          ? tr("Your account has no recovery key, so confirm this device from one where you're already signed in, or start fresh here.")
+          : tr("Your account has no recovery key, and no other device of yours can confirm this one: start fresh here.")}</p>
     {:else}
-      <p>{tr("This device can't read older encrypted messages yet. Choose how to unlock it:")}</p>
+      <p>{withDevice
+          ? tr("This device can't read older encrypted messages yet. Choose how to unlock it:")
+          : tr("This device can't read older encrypted messages yet. Your recovery key unlocks them.")}</p>
     {/if}
-    <div class="options">
-      <button
-        class="option"
-        disabled={busy || !status?.can_verify_with_device}
-        onclick={() => run(verifyThisDevice)}
-      >
+    <!-- What can't work goes last, and says why. -->
+    <div class="options" class:reverse={!withDevice}>
+      <button class="option" disabled={busy || !withDevice} onclick={() => ((stoppedByUs = false), run(verifyThisDevice))}>
         <span class="icon"><Smartphone size={20} /></span>
-        <span><strong>{tr("Use another device")}</strong><small>{tr("QR code or emoji, with Element")}</small></span>
+        <span><strong>{tr("Use another device")}</strong><small>{withDevice ? tr("Compare emoji or scan a QR code") : tr("No other device of yours can confirm this one")}</small></span>
       </button>
       {#if status?.recovery !== "disabled"}
-        <button class="option" disabled={busy} onclick={() => (mode = "key")}>
+        <button class="option" disabled={busy} onclick={() => ((mode = "key"), (error = null))}>
           <span class="icon"><KeyRound size={20} /></span>
           <span><strong>{tr("Enter recovery key")}</strong><small>{tr("The key you saved when setting up recovery")}</small></span>
         </button>
@@ -238,10 +329,11 @@
     </div>
   {/if}
 
-  {#if error}<p class="error">{error}</p>{/if}
+  {#if error}<p class="error" role="alert">{error}</p>{/if}
 </div>
 {#if scanning && v?.state === "choose"}
   <QrScanner onDone={() => (scanning = false)} onClose={() => (scanning = false)} />
+{/if}
 {/if}
 
 <style>
@@ -263,9 +355,11 @@
     background: var(--surface);
     box-shadow: 0 24px 64px rgb(0 0 0 / 0.5);
     translate: -50% -50%;
+    max-height: calc(100% - 24px);
+    overflow-y: auto;
   }
   h2 {
-    margin: 0 0 8px;
+    margin: 0 36px 8px 0;
     font-size: 1.3rem;
   }
   p {
@@ -273,16 +367,17 @@
     color: var(--muted);
     line-height: 1.4;
   }
-  p strong {
-    color: var(--text);
-  }
   .close {
     position: absolute;
-    top: 12px;
-    right: 14px;
+    top: 10px;
+    right: 10px;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
     border: none;
+    border-radius: 50%;
     background: none;
-    font-size: 1.5rem;
     color: var(--muted);
     cursor: pointer;
   }
@@ -290,6 +385,12 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+  .options.reverse {
+    flex-direction: column-reverse;
+  }
+  .advice {
+    margin: 12px 0 0;
   }
   .option {
     display: flex;
@@ -307,7 +408,7 @@
     background: var(--surface-hover);
   }
   .option:disabled {
-    opacity: 0.45;
+    opacity: 0.6;
     cursor: default;
   }
   .option span:last-child {

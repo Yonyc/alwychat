@@ -1,3 +1,4 @@
+import { timers } from "./timers.svelte";
 import { searchMessages, searchStatus, type KindFilter, type SearchHit, type SearchStatus } from "$lib/backend";
 
 /** Results come this long after the last keystroke. */
@@ -10,7 +11,9 @@ const PAGE = 40;
 export class MessageSearch {
   query = $state("");
   kind = $state<KindFilter | null>(null);
-  hits = $state<SearchHit[]>([]);
+  #found = $state<SearchHit[]>([]);
+  /** Results, without a message that disappears while they're on screen. */
+  hits = $derived(this.#found.filter((h) => !timers.gone(h.room_id, h.timestamp)));
   loading = $state(false);
   /** No more results to page through. */
   done = $state(false);
@@ -33,6 +36,8 @@ export class MessageSearch {
   /** Call when `query` or `kind` changed. */
   changed() {
     clearTimeout(this.#timer);
+    // Said from the first letter on: "No messages found" flashed before the search had started.
+    this.loading = this.active;
     this.#timer = setTimeout(() => this.#run(), DEBOUNCE_MS);
   }
 
@@ -40,18 +45,20 @@ export class MessageSearch {
     const generation = ++this.#generation;
     this.error = null;
     if (!this.active) {
-      this.hits = [];
+      this.#found = [];
       this.done = true;
+      this.loading = false;
       return;
     }
     this.loading = true;
     try {
       const hits = await searchMessages(this.query, { roomId: this.#roomId, kind: this.kind });
       if (generation !== this.#generation) return;
-      this.hits = hits;
+      this.#found = hits;
       this.done = hits.length < PAGE;
     } catch (e) {
-      if (generation === this.#generation) this.error = String(e);
+      // Results of what was typed before would look like this search's.
+      if (generation === this.#generation) (this.error = String(e)), (this.#found = []);
     } finally {
       if (generation === this.#generation) this.loading = false;
     }
@@ -60,15 +67,15 @@ export class MessageSearch {
 
   /** The next page (older results). */
   async more() {
-    if (this.done || this.loading || !this.hits.length) return;
+    if (this.done || this.loading || !this.#found.length) return;
     const generation = this.#generation;
     this.loading = true;
     try {
-      const before = this.hits[this.hits.length - 1].timestamp;
+      const before = this.#found[this.#found.length - 1].timestamp;
       const hits = await searchMessages(this.query, { roomId: this.#roomId, kind: this.kind, before });
       if (generation !== this.#generation) return;
-      const seen = new Set(this.hits.map((h) => h.event_id));
-      this.hits.push(...hits.filter((h) => !seen.has(h.event_id)));
+      const seen = new Set(this.#found.map((h) => h.event_id));
+      this.#found.push(...hits.filter((h) => !seen.has(h.event_id)));
       this.done = hits.length < PAGE;
     } catch (e) {
       this.error = String(e);
@@ -96,7 +103,7 @@ export class MessageSearch {
       await this.#updateStatus();
       const grew = (this.status?.messages ?? 0) > before;
       // Only the first page is refreshed: don't reshuffle what the user scrolled through.
-      if (grew && this.active && this.hits.length <= PAGE && !this.loading) void this.#run();
+      if (grew && this.active && this.#found.length <= PAGE && !this.loading) void this.#run();
     }, REFRESH_MS);
   }
 

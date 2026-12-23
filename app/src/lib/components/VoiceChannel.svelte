@@ -7,6 +7,7 @@
   import VolumeX from "@lucide/svelte/icons/volume-x";
   import type { RoomSummary } from "$lib/backend";
   import { call } from "$lib/stores/call.svelte";
+  import MonitorUp from "@lucide/svelte/icons/monitor-up";
   import Avatar from "./Avatar.svelte";
   import { contextMenu } from "$lib/stores/menu.svelte";
   import { mutes } from "$lib/stores/mutes.svelte";
@@ -43,6 +44,8 @@
     avatar: string | null;
     speaking: boolean;
     muted: boolean;
+    /** Sharing their screen (known only while we're in the channel). */
+    sharing: boolean;
   };
   // While we're in it, LiveKit knows first (and who speaks); otherwise the room's call members.
   const people = $derived.by((): Person[] => {
@@ -52,13 +55,14 @@
         id: t.id,
         userId: t.userId,
         isMe: t.isMe,
-        name: t.isMe ? `${t.name} (you)` : t.name,
+        name: t.name,
         avatar: t.avatar,
         speaking: t.speaking,
         muted: !t.micOn,
+        sharing: t.sharing,
       }));
     }
-    return room.in_call.map((m) => ({ id: m.user_id, userId: m.user_id, isMe: false, name: m.name, avatar: m.avatar, speaking: false, muted: false }));
+    return room.in_call.map((m) => ({ id: m.user_id, userId: m.user_id, isMe: false, name: m.name, avatar: m.avatar, speaking: false, muted: false, sharing: false }));
   });
   /** Right-click on the channel itself. */
   function channelMenu(e: MouseEvent) {
@@ -85,7 +89,7 @@
   }
   const menuPerson = (p: Person) => ({
     userId: p.userId,
-    name: p.name.replace(/ \(you\)$/, ""),
+    name: p.name,
     avatar: p.avatar,
     isMe: p.isMe,
     live: connected,
@@ -117,7 +121,8 @@
             aria-label={p.name}
           >
             <span class="avatar"><Avatar name={p.name} mxc={p.avatar} size={24} /></span>
-            <span class="who">{p.name}</span>
+            <span class="who">{p.name}{p.isMe ? tr(" (you)") : ""}</span>
+            {#if p.sharing}<span class="sharing" title={tr("Sharing their screen")}><MonitorUp size={14} /></span>{/if}
             {#if connected && !p.isMe && call.isMutedForMe(p.userId)}<VolumeX size={13} />{/if}
             {#if p.isMe && call.deafened}<HeadphoneOff size={13} />{:else if p.muted}<MicOff size={13} />{/if}
           </button>
@@ -132,6 +137,10 @@
     margin: 2px 4px;
     border-radius: 12px;
     transition: background 0.15s var(--ease);
+  }
+  .sharing {
+    display: grid;
+    color: var(--ok);
   }
   .channel.connected {
     background: color-mix(in srgb, #31d158 10%, transparent);
@@ -183,6 +192,10 @@
   }
   .live {
     color: #31d158;
+  }
+  /* The bright green can't be read on a light background. */
+  :global(:root[data-theme="light"]) .live {
+    color: #146c2e;
   }
   .chat {
     position: relative;
@@ -242,7 +255,6 @@
     display: flex;
     border-radius: 50%;
     box-shadow: 0 0 0 2px transparent;
-    transition: box-shadow 0.12s var(--ease);
   }
   .speaking .avatar {
     box-shadow: 0 0 0 2px #31d158;

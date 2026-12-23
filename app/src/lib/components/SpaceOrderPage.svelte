@@ -2,6 +2,8 @@
   import { tr } from "$lib/i18n/index.svelte";
   import { reorderSpace, spaceCategories, type SpaceCategory, type SpaceChild } from "$lib/backend";
   import { peek, remember } from "$lib/cache";
+  import { friendlyError } from "$lib/errors";
+  import { contextMenu } from "$lib/stores/menu.svelte";
   import { onMount } from "svelte";
   import Page from "./Page.svelte";
   import ReorderList from "./ReorderList.svelte";
@@ -19,7 +21,6 @@
   let top = $state<SpaceChild[]>(children);
   // svelte-ignore state_referenced_locally
   let categories = $state<SpaceCategory[]>(peek<SpaceCategory[]>(`categories:${spaceId}`, true) ?? []);
-  let error = $state<string | null>(null);
   let saving = $state(0);
 
   onMount(() => {
@@ -40,14 +41,13 @@
   /** Saves run one after another, so a quick second move can't land before the first. */
   let queue: Promise<void> = Promise.resolve();
   function save(space: string, ids: string[], undo: () => void) {
-    error = null;
     saving++;
     queue = queue.then(async () => {
       try {
         await reorderSpace(space, ids);
       } catch (e) {
         undo();
-        error = tr("Couldn't save the order: {e}", { e });
+        contextMenu.flash(tr("Couldn't save the order: {e}", { e: friendlyError(e) }));
       } finally {
         saving--;
       }
@@ -106,5 +106,4 @@
     <p class="m-hint">{tr("Nothing to reorder yet.")}</p>
   {/if}
   {#if saving}<p class="m-hint">{tr("Saving…")}</p>{/if}
-  {#if error}<p class="m-error">{error}</p>{/if}
 </Page>

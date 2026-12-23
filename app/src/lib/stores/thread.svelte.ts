@@ -1,6 +1,6 @@
 import { closeThread, loadOlder, openThread, type TimelineEntry } from "$lib/backend";
 import { applyDiffs } from "./list";
-import { withoutEchoes } from "./chat.svelte";
+import { chat, withoutEchoes } from "./chat.svelte";
 
 /**
  * A thread open beside its chat. Mirrors the parts of the chat store the chat view reads, so
@@ -23,20 +23,48 @@ export class ThreadTimeline {
   #all: TimelineEntry[] = [];
   /** Bumped once the core holds the thread (see Chat.opened). */
   opened = $state(0);
+  opening = $state(true);
+  #settled: Promise<unknown>;
+  readonly live = true;
+  #room: string;
 
   constructor(roomId: string, root: string) {
     this.root = root;
-    openThread(roomId, root, (diffs) => {
+    this.#room = roomId;
+    this.#settled = this.#load();
+  }
+
+  /** Resolves once the core holds the thread (or failed to). */
+  settled() {
+    return this.#settled;
+  }
+
+  /** After `error`: open it again. */
+  retry() {
+    this.error = null;
+    this.#settled = this.#load();
+  }
+
+  #load(): Promise<unknown> {
+    this.opening = true;
+    this.#all = [];
+    // The core opens a thread in its chat, which may still be opening itself.
+    const start = () => openThread(this.#room, this.root, (diffs) => {
       if (!this.#open) return;
       applyDiffs(this.#all, diffs);
       this.entries = withoutEchoes(this.#all.slice());
       this.loaded = true;
-    })
+    });
+    return chat
+      .settled()
+      .then(() => (this.#open ? start() : undefined))
       .then(() => {
         this.opened++;
-        return this.older();
+        // Not waited for: the thread can already be written in.
+        void this.older();
       })
-      .catch((e) => (this.error = String(e)));
+      .catch((e) => (this.error = String(e)))
+      .finally(() => (this.opening = false));
   }
 
   olderFailed = $state(false);

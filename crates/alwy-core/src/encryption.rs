@@ -11,7 +11,8 @@ use matrix_sdk::{
     Client,
     encryption::{
         CrossSigningResetAuthType, VerificationState,
-        recovery::{IdentityResetHandle, RecoveryState},
+        recovery::{IdentityResetHandle, RecoveryError, RecoveryState},
+        secret_storage::SecretStorageError,
         verification::{
             QrVerification, QrVerificationData, QrVerificationState, SasState, SasVerification,
             VerificationRequest, VerificationRequestState,
@@ -21,6 +22,7 @@ use matrix_sdk::{
         VerificationMethod, request::ToDeviceKeyVerificationRequestEvent,
     },
 };
+use matrix_sdk_base::crypto::secret_storage::DecodeError;
 use serde::Serialize;
 use tracing::warn;
 
@@ -35,9 +37,10 @@ pub struct EncryptionStatus {
     pub can_verify_with_device: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryStatus {
+    /// The server couldn't be asked yet (offline since the start, or still starting).
     Unknown,
     /// All secrets are here: old messages can be decrypted from the key backup.
     Enabled,
@@ -479,10 +482,23 @@ impl crate::Core {
             let verified = encryption.verification_state().map(|_| ());
             let recovery = encryption.recovery().state_stream().map(|_| ());
             let mut changes = stream::select(verified, recovery);
+            // The SDK asks the server about recovery once, at the start: without a connection
+            // then, it would never know. Ask again until there's an answer.
+            let mut answer = RecoveryStatus::Unknown;
             loop {
-                on_status(status(&client).await);
-                if changes.next().await.is_none() {
-                    return;
+                let mut now = status(&client).await;
+                if now.recovery == RecoveryStatus::Unknown {
+                    now.recovery = answer;
+                }
+                let unknown = now.recovery == RecoveryStatus::Unknown;
+                on_status(now);
+                tokio::select! {
+                    change = changes.next() => if change.is_none() {
+                        return;
+                    },
+                    () = crate::rt::sleep(RECOVERY_RETRY), if unknown => {
+                        answer = recovery_status(&client).await;
+                    }
                 }
             }
         });
@@ -501,7 +517,7 @@ impl crate::Core {
             .recovery()
             .recover(key.trim())
             .await
-            .map_err(|e| Error::Encryption(e.to_string()))
+            .map_err(recover_error)
     }
 
     /// "Start fresh": new encryption keys for the account, made on this device, which is then
@@ -668,6 +684,71 @@ impl crate::Core {
     }
 }
 
+/// How long before asking again about recovery while the answer isn't known.
+const RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why the recovery key didn't unlock anything: above all, tell a wrong key from the rest.
+fn recover_error(error: RecoveryError) -> Error {
+    match error {
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(e)) => match e {
+            // The account's own key description is what we can't use: not the person's fault.
+            DecodeError::UnsupportedAlgorithm(_)
+            | DecodeError::KdfIterationCount(_)
+            | DecodeError::MacLength(..)
+            | DecodeError::IvLength(..) => Error::Encryption(e.to_string()),
+            _ => Error::WrongRecoveryKey,
+        },
+        RecoveryError::SecretStorage(SecretStorageError::MissingKeyInfo { .. }) => {
+            Error::NoRecoveryKey
+        }
+        RecoveryError::SecretStorage(SecretStorageError::Sdk(e)) | RecoveryError::Sdk(e) => {
+            Error::Matrix(e)
+        }
+        e => Error::Encryption(e.to_string()),
+    }
+}
+
+/// Is recovery set up on the account? What the SDK knows, else asked to the server.
+pub(crate) async fn recovery_status(client: &Client) -> RecoveryStatus {
+    let encryption = client.encryption();
+    match encryption.recovery().state() {
+        RecoveryState::Unknown => {}
+        RecoveryState::Enabled => return RecoveryStatus::Enabled,
+        RecoveryState::Incomplete => return RecoveryStatus::Incomplete,
+        RecoveryState::Disabled => return RecoveryStatus::Disabled,
+    }
+    let on_account = encryption.secret_storage().is_enabled().await.ok();
+    if on_account != Some(true) {
+        return recovery_from(on_account, false, None);
+    }
+    let signing_keys = encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|s| s.is_complete());
+    let backup_missing = if encryption.backups().are_enabled().await {
+        Some(false)
+    } else {
+        encryption.backups().exists_on_server().await.ok()
+    };
+    recovery_from(on_account, signing_keys, backup_missing)
+}
+
+/// `on_account`: a recovery key exists; `backup_missing`: the account has a key backup this
+/// device can't read. `None`: the server didn't answer.
+fn recovery_from(
+    on_account: Option<bool>,
+    signing_keys: bool,
+    backup_missing: Option<bool>,
+) -> RecoveryStatus {
+    match (on_account, signing_keys, backup_missing) {
+        (None, ..) => RecoveryStatus::Unknown,
+        (Some(false), ..) => RecoveryStatus::Disabled,
+        (Some(true), false, _) | (Some(true), true, Some(true)) => RecoveryStatus::Incomplete,
+        (Some(true), true, Some(false)) => RecoveryStatus::Enabled,
+        (Some(true), true, None) => RecoveryStatus::Unknown,
+    }
+}
+
 async fn status(client: &Client) -> EncryptionStatus {
     let encryption = client.encryption();
     EncryptionStatus {
@@ -691,6 +772,46 @@ async fn status(client: &Client) -> EncryptionStatus {
 #[cfg(test)]
 mod tests {
     use matrix_sdk::encryption::verification::QrVerificationData;
+
+    use super::*;
+
+    #[test]
+    fn a_wrong_recovery_key_says_so() {
+        let of = |e: DecodeError| {
+            recover_error(RecoveryError::SecretStorage(
+                SecretStorageError::SecretStorageKey(e),
+            ))
+        };
+        assert!(matches!(
+            of(DecodeError::Parity(1, 2)),
+            Error::WrongRecoveryKey
+        ));
+        assert!(matches!(
+            of(DecodeError::KeyLength(35, 12)),
+            Error::WrongRecoveryKey
+        ));
+        assert!(matches!(
+            of(DecodeError::UnsupportedAlgorithm("x".into())),
+            Error::Encryption(_)
+        ));
+        let none = SecretStorageError::MissingKeyInfo { key_id: None };
+        assert!(matches!(
+            recover_error(RecoveryError::SecretStorage(none)),
+            Error::NoRecoveryKey
+        ));
+    }
+
+    #[test]
+    fn recovery_states() {
+        use RecoveryStatus::*;
+        // Offline: not known, never "not set up".
+        assert_eq!(recovery_from(None, true, Some(false)), Unknown);
+        assert_eq!(recovery_from(Some(false), false, None), Disabled);
+        assert_eq!(recovery_from(Some(true), false, None), Incomplete);
+        assert_eq!(recovery_from(Some(true), true, Some(true)), Incomplete);
+        assert_eq!(recovery_from(Some(true), true, Some(false)), Enabled);
+        assert_eq!(recovery_from(Some(true), true, None), Unknown);
+    }
 
     /// A valid self-verification code (from matrix-sdk-qrcode's docs): binary keys inside.
     const SAMPLE: &[u8] = b"MATRIX\

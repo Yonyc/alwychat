@@ -36,6 +36,12 @@ pub struct OutgoingFile {
     /// decode video here). Without them other apps show a blank box of the wrong shape.
     #[serde(default)]
     pub video: Option<VideoMeta>,
+    /// The message this answers (an event ID).
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Mentions picked while typing the caption: those people are notified.
+    #[serde(default)]
+    pub mentions: Vec<crate::mentions::MentionInput>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -73,6 +79,16 @@ fn video_thumbnail(jpeg: Vec<u8>) -> Option<(Thumbnail, Option<String>)> {
     ))
 }
 
+/// "12.5 MB" for error messages.
+pub(crate) fn megabytes(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 10.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
 /// `com.alwy.chat.gallery`: which album a photo belongs to (other clients just show the photos).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GalleryRef {
@@ -90,7 +106,7 @@ impl crate::Core {
         mut file: OutgoingFile,
         mut bytes: Vec<u8>,
     ) -> Result<()> {
-        let timeline = self.timeline(room_id)?;
+        let timeline = self.sending_timeline(room_id).await?;
         // A video's preview frame: after the file's bytes, or base64 in its description.
         let video = file.video.take();
         let preview = video.as_ref().and_then(|v| {
@@ -104,7 +120,8 @@ impl crate::Core {
             }
         });
         let hd = self
-            .chat_media_hd(room_id)
+            // (`room_id` can be a thread's first message.)
+            .chat_media_hd(timeline.room().room_id().as_str())
             .await?
             .unwrap_or(self.settings().hd_media);
 
@@ -112,11 +129,12 @@ impl crate::Core {
             .mime
             .filter(|m| !m.is_empty() && m != "application/octet-stream")
             .unwrap_or_else(|| guess_mime(&file.filename, &bytes).to_owned());
+        let (caption, mentions) =
+            crate::mentions::caption(file.caption.as_deref().unwrap_or(""), &file.mentions);
         let mut config = AttachmentConfig {
-            caption: file
-                .caption
-                .filter(|c| !c.trim().is_empty())
-                .map(matrix_sdk::ruma::events::room::message::TextMessageEventContent::markdown),
+            caption,
+            mentions,
+            in_reply_to: crate::timeline::reply_target(file.reply_to.as_deref())?,
             extra_content: {
                 let mut map = serde_json::Map::new();
                 if let Some(g) = file.gallery {
@@ -130,9 +148,11 @@ impl crate::Core {
             ..Default::default()
         };
 
+        // The server's limit (unknown offline: then the server itself will say).
+        let max = self.max_upload_size().await.unwrap_or(u64::MAX);
         let (bytes, mime, filename) = if is_processable_image(&mime) {
             let filename = file.filename.clone();
-            let processed = crate::rt::blocking(move || prepare_image(bytes, &mime, hd))
+            let processed = crate::rt::blocking(move || prepare_image(bytes, &mime, hd, max))
                 .await
                 .map_err(|e| Error::Upload(e.to_string()))??;
             config.info = Some(AttachmentInfo::Image(BaseImageInfo {
@@ -157,6 +177,12 @@ impl crate::Core {
             };
             (processed.bytes, processed.mime, filename)
         } else {
+            if bytes.len() as u64 > max {
+                return Err(Error::TooLarge {
+                    size: bytes.len() as u64,
+                    max,
+                });
+            }
             let size = UInt::new(bytes.len() as u64);
             config.info = Some(if mime.starts_with("video/") {
                 let video = video.unwrap_or_default();
@@ -192,6 +218,11 @@ impl crate::Core {
             .use_send_queue()
             .await
             .map_err(|e| Error::Upload(e.to_string()))
+    }
+
+    /// The biggest file the homeserver takes, in bytes (asked once, then remembered).
+    pub async fn max_upload_size(&self) -> Result<u64> {
+        Ok(self.client()?.load_or_fetch_max_upload_size().await?.into())
     }
 
     /// The chat's own HD choice, or `None` to follow the app default.
@@ -230,7 +261,7 @@ struct PreparedImage {
 }
 
 /// Decode once (applying the camera's EXIF rotation), maybe compress, and make a thumbnail.
-fn prepare_image(bytes: Vec<u8>, mime: &str, hd: bool) -> Result<PreparedImage> {
+fn prepare_image(bytes: Vec<u8>, mime: &str, hd: bool, max: u64) -> Result<PreparedImage> {
     let image = decode_oriented(&bytes)?;
     let (width, height) = (image.width(), image.height());
     let blurhash = crate::blurhash::of_image(&image);
@@ -249,8 +280,8 @@ fn prepare_image(bytes: Vec<u8>, mime: &str, hd: bool) -> Result<PreparedImage> 
         })
         .flatten();
 
-    if hd {
-        // Original bytes untouched (EXIF kept; viewers rotate), but report rotated size.
+    // HD keeps the original bytes (EXIF kept; viewers rotate) while the server takes them.
+    if hd && bytes.len() as u64 <= max {
         return Ok(PreparedImage {
             bytes,
             mime: mime.to_owned(),
@@ -262,18 +293,51 @@ fn prepare_image(bytes: Vec<u8>, mime: &str, hd: bool) -> Result<PreparedImage> 
         });
     }
 
-    let resized = if width.max(height) > COMPRESSED_MAX_SIDE {
-        image.resize(
-            COMPRESSED_MAX_SIDE,
-            COMPRESSED_MAX_SIDE,
-            image::imageops::FilterType::Lanczos3,
-        )
+    // Re-encode, smaller each step until the server takes it. An HD photo over the limit
+    // starts at full size and high quality, so it loses as little as possible.
+    let longest = width.max(height);
+    let steps: &[(u32, u8)] = if hd {
+        &[
+            (u32::MAX, 92),
+            (4096, 88),
+            (COMPRESSED_MAX_SIDE, COMPRESSED_QUALITY),
+            (1600, 75),
+            (1280, 70),
+            (1024, 65),
+        ]
     } else {
-        image
+        &[
+            (COMPRESSED_MAX_SIDE, COMPRESSED_QUALITY),
+            (1600, 75),
+            (1280, 70),
+            (1024, 65),
+        ]
     };
-    let jpeg = encode_jpeg(&resized, COMPRESSED_QUALITY)?;
+    let mut result = None;
+    for &(side, quality) in steps {
+        let resized = if longest > side {
+            image.resize(side, side, image::imageops::FilterType::Lanczos3)
+        } else {
+            image.clone()
+        };
+        let jpeg = encode_jpeg(&resized, quality)?;
+        let fits = jpeg.len() as u64 <= max;
+        result = Some((resized, jpeg));
+        if fits {
+            break;
+        }
+    }
+    let Some((resized, jpeg)) = result else {
+        return Err(Error::Upload("empty photo".into()));
+    };
+    if jpeg.len() as u64 > max {
+        return Err(Error::TooLarge {
+            size: jpeg.len() as u64,
+            max,
+        });
+    }
     // Small originals can be smaller than our re-encode (e.g. PNG screenshots): keep them.
-    if jpeg.len() >= bytes.len() && resized.width() == width {
+    if !hd && jpeg.len() >= bytes.len() && resized.width() == width && bytes.len() as u64 <= max {
         return Ok(PreparedImage {
             bytes,
             mime: mime.to_owned(),
@@ -363,9 +427,41 @@ mod tests {
         out
     }
 
+    /// A detailed photo (noise compresses badly), as PNG.
+    fn noisy_png(width: u32, height: u32) -> Vec<u8> {
+        let mut seed = 0x2545_f491_u32;
+        let img = image::RgbImage::from_fn(width, height, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8])
+        });
+        let mut out = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn photos_over_the_server_limit_are_shrunk_to_fit() {
+        let original = noisy_png(3000, 2000);
+        let max = 1_500_000;
+        assert!(original.len() as u64 > max);
+        // HD: the original is too big, so it is re-encoded until it fits.
+        let p = prepare_image(original.clone(), "image/png", true, max).unwrap();
+        assert!(p.bytes.len() as u64 <= max, "{} > {max}", p.bytes.len());
+        assert_eq!(p.mime, "image/jpeg");
+        // Nothing can fit a tiny limit: a clear error, not a failed upload later.
+        let e = prepare_image(original, "image/png", false, 1_000)
+            .err()
+            .unwrap();
+        assert!(e.to_string().starts_with("too big for your server"), "{e}");
+    }
+
     #[test]
     fn compressed_photos_are_resized_with_a_thumbnail() {
-        let p = prepare_image(png(4000, 3000), "image/png", false).unwrap();
+        let p = prepare_image(png(4000, 3000), "image/png", false, u64::MAX).unwrap();
         assert_eq!((p.width, p.height), (2048, 1536));
         assert_eq!(p.mime, "image/jpeg");
         assert!(p.reencoded);
@@ -376,7 +472,7 @@ mod tests {
     #[test]
     fn hd_keeps_the_original_bytes() {
         let original = png(3000, 1000);
-        let p = prepare_image(original.clone(), "image/png", true).unwrap();
+        let p = prepare_image(original.clone(), "image/png", true, u64::MAX).unwrap();
         assert_eq!(p.bytes, original);
         assert_eq!((p.width, p.height), (3000, 1000));
         assert!(p.thumbnail.is_some());
@@ -384,7 +480,7 @@ mod tests {
 
     #[test]
     fn small_images_get_no_thumbnail() {
-        let p = prepare_image(png(400, 300), "image/png", false).unwrap();
+        let p = prepare_image(png(400, 300), "image/png", false, u64::MAX).unwrap();
         assert!(p.thumbnail.is_none());
     }
 

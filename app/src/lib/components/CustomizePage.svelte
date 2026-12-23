@@ -4,13 +4,18 @@
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import { setQuickReaction, setTheme, uploadWallpaper } from "$lib/backend";
   import { chat } from "$lib/stores/chat.svelte";
-  import { pickImage } from "$lib/pickImage";
-  import { DEFAULT_QUICK_REACTION, DEFAULT_THEME, QUICK_REACTIONS, THEMES, themeById, type Theme } from "$lib/themes";
+  import { pickWallpaper } from "$lib/pickImage";
+  import { bubbleGradient, DEFAULT_QUICK_REACTION, DEFAULT_THEME, QUICK_REACTIONS, THEMES, themeById, type Theme } from "$lib/themes";
   import ChatScene from "./ChatScene.svelte";
   import Page from "./Page.svelte";
   import { fade, fly } from "svelte/transition";
   import { untrack } from "svelte";
   import { onBack } from "$lib/back.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { friendlyError } from "$lib/errors";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Plus from "@lucide/svelte/icons/plus";
+  import EmojiPicker from "./EmojiPicker.svelte";
 
   /** Messenger's "Customize": the chat's theme (or a photo) and quick reaction, for everyone. */
   let {
@@ -30,18 +35,20 @@
   let alsoEmoji = $state(true);
   let busy = $state(false);
   let error = $state<string | null>(null);
-  let customEmoji = $state("");
+  /** The full picker, for a quick reaction that isn't suggested. */
+  let anyEmoji = $state(false);
+  const previewing = $derived(!!preview);
   $effect(() => {
-    if (preview) return onBack(() => (preview = null));
+    if (previewing) return onBack(() => (preview = null));
   });
 
   async function pickPhoto() {
     error = null;
     try {
-      const image = await pickImage(1600);
+      const image = await pickWallpaper();
       if (image) preview = { theme: current, photo: { data: image.data, url: image.preview } };
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 
@@ -63,7 +70,7 @@
       onClose();
     } catch (e) {
       chat.style = previous;
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = false;
     }
@@ -72,13 +79,26 @@
   async function removePhoto() {
     const previous = chat.style;
     if (previous) chat.style = { ...previous, wallpaper: null };
-    await setTheme(roomId, style?.theme ?? DEFAULT_THEME.id, null).catch((e) => ((chat.style = previous), (error = String(e))));
+    await setTheme(roomId, style?.theme ?? DEFAULT_THEME.id, null).catch((e) => ((chat.style = previous), (error = friendlyError(e))));
   }
 
   async function chooseQuick(emoji: string) {
     const previous = chat.style;
     if (previous) chat.style = { ...previous, quick_reaction: emoji };
-    await setQuickReaction(roomId, emoji).catch((e) => ((chat.style = previous), (error = String(e))));
+    await setQuickReaction(roomId, emoji).catch((e) => ((chat.style = previous), (error = friendlyError(e))));
+  }
+  /** Each sample bubble shows its own slice of the screen's gradient, like the chat's bubbles
+   * (MessageBubble): a whole gradient in every bubble promised other colours. */
+  function slices(node: HTMLElement) {
+    const place = () => {
+      // Without the page's own slide-in: relative to it, not to the screen.
+      const top = node.parentElement!.getBoundingClientRect().top;
+      for (const el of node.querySelectorAll<HTMLElement>(".msg.out"))
+        el.style.setProperty("--bubble-y", `${Math.round(el.getBoundingClientRect().top - top)}px`);
+    };
+    const seen = new ResizeObserver(place);
+    seen.observe(node);
+    return { destroy: () => seen.disconnect() };
   }
 </script>
 
@@ -120,26 +140,16 @@
         <button class:on={e === quick} disabled={!canEdit} onclick={() => chooseQuick(e)}>{e}</button>
       {/each}
       {#if !QUICK_REACTIONS.includes(quick)}<button class="on" disabled>{quick}</button>{/if}
+      <button class="more" disabled={!canEdit} aria-expanded={anyEmoji} aria-label={tr("Any emoji")} title={tr("Any emoji")} onclick={() => (anyEmoji = !anyEmoji)}><Plus size={22} /></button>
     </div>
-    <form
-      class="custom"
-      onsubmit={(e) => {
-        e.preventDefault();
-        const emoji = [...new Intl.Segmenter().segment(customEmoji.trim())][0]?.segment;
-        if (emoji) void chooseQuick(emoji);
-        customEmoji = "";
-      }}
-    >
-      <input class="m-input" bind:value={customEmoji} placeholder={tr("Any emoji")} maxlength="16" disabled={!canEdit} />
-      <button class="m-btn plain" disabled={!canEdit || !customEmoji.trim()}>{tr("Use")}</button>
-    </form>
+    {#if anyEmoji && canEdit}<div class="any"><EmojiPicker onPick={(e) => ((anyEmoji = false), void chooseQuick(e))} /></div>{/if}
   {/if}
   {#if error}<p class="m-error">{error}</p>{/if}
 </Page>
 
 {#if preview}
   {@const t = preview.theme}
-  <div class="preview" class:plain={!preview.photo && !t.scene} style:--accent-a={t.a} style:--accent-b={t.b} transition:fly={{ y: 40, duration: 220 }}>
+  <div class="preview" class:plain={!preview.photo && !t.scene} style:--accent-a={t.a} style:--accent-b={t.b} style:--bubble={bubbleGradient(t)} role="dialog" aria-modal="true" aria-label={tr("Preview")} use:focusTrap transition:fly={{ y: 40, duration: 220 }}>
     {#if preview.photo}
       <div class="bg photo" style:background-image="url({preview.photo.url})"></div>
     {:else if t.scene}
@@ -148,10 +158,10 @@
       <div class="bg plain"></div>
     {/if}
     <header>
-      <button class="back" onclick={() => (preview = null)} aria-label={tr("Back")}>←</button>
-      <h2>{tr("Previewing {value}", { value: preview.photo ? "your photo" : t.name })}</h2>
+      <button class="back" onclick={() => (preview = null)} aria-label={tr("Back")} title={tr("Back")}><ArrowLeft size={22} /></button>
+      <h2>{preview.photo ? tr("Preview of your photo") : tr("Previewing {value}", { value: t.name })}</h2>
     </header>
-    <div class="messages">
+    <div class="messages" use:slices>
       <p class="msg out">{tr("There are many themes to choose from, and each one is a little different.")}</p>
       <p class="msg out">{tr("Your messages in this chat look like this, for everyone.")}</p>
       <p class="msg in" style:background={t.incoming ?? (preview.photo ? "rgb(20 22 30 / 0.82)" : "var(--surface-2)")}>{tr("And the others' messages look like this.")}</p>
@@ -193,6 +203,10 @@
   }
   .card:disabled {
     cursor: default;
+  }
+  /* Not ours to change: only the one in use stands out. */
+  .card:disabled:not(.on) {
+    opacity: 0.45;
   }
   .thumb {
     position: relative;
@@ -261,9 +275,15 @@
   .emojis button.on {
     border-color: var(--accent-a);
   }
-  .custom {
-    display: flex;
-    gap: 8px;
+  .emojis .more {
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+  }
+  .any {
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 14px;
   }
   .preview {
     position: fixed;
@@ -310,6 +330,9 @@
     font-size: 1.25rem;
   }
   .back {
+    display: grid;
+    place-items: center;
+    padding: 0;
     width: 42px;
     height: 42px;
     border: none;
@@ -336,8 +359,10 @@
   }
   .msg.out {
     align-self: flex-end;
-    background: linear-gradient(to bottom, var(--accent-a), var(--accent-b));
-    background-attachment: fixed;
+    background: var(--bubble);
+    text-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
+    background-size: 100% var(--app-height, 100vh);
+    background-position: 0 calc(-1 * var(--bubble-y, 0px));
     color: white;
   }
   .msg.in {

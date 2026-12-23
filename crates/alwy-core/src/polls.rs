@@ -2,18 +2,21 @@
 
 use matrix_sdk::ruma::{
     OwnedEventId,
-    events::poll::{
-        start::PollKind,
-        unstable_end::UnstablePollEndEventContent,
-        unstable_response::UnstablePollResponseEventContent,
-        unstable_start::{
-            NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
-            UnstablePollStartContentBlock, UnstablePollStartEventContent,
+    events::{
+        poll::{
+            start::PollKind,
+            unstable_end::UnstablePollEndEventContent,
+            unstable_response::UnstablePollResponseEventContent,
+            unstable_start::{
+                NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+                UnstablePollStartContentBlock, UnstablePollStartEventContent,
+            },
         },
+        room::message::{Relation, RelationWithoutReplacement},
     },
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, timeline::Answer};
 
 impl crate::Core {
     /// Start a poll. `disclosed`: everyone sees the results while it runs.
@@ -24,6 +27,7 @@ impl crate::Core {
         answers: &[String],
         disclosed: bool,
         multiple: bool,
+        reply_to: Option<&str>,
     ) -> Result<()> {
         let answers: Vec<UnstablePollAnswer> = answers
             .iter()
@@ -44,10 +48,19 @@ impl crate::Core {
         if multiple {
             block.max_selections = (count as u32).into();
         }
-        let content =
-            UnstablePollStartEventContent::New(NewUnstablePollStartEventContent::new(block));
-        self.timeline(room_id)?
-            .send(content.into())
+        let timeline = self.sending_timeline(room_id).await?;
+        let mut poll = NewUnstablePollStartEventContent::new(block);
+        let mut extra = None;
+        if let Some(reply) = Answer::to(&timeline, room_id, reply_to).await? {
+            poll.relates_to = match reply.relation {
+                Relation::Reply(r) => Some(RelationWithoutReplacement::Reply(r)),
+                Relation::Thread(t) => Some(RelationWithoutReplacement::Thread(t)),
+                _ => None,
+            };
+            extra = reply.mentions;
+        }
+        timeline
+            .send_with_extra_content(UnstablePollStartEventContent::New(poll).into(), extra)
             .await
             .map_err(|e| Error::Poll(e.to_string()))?;
         Ok(())

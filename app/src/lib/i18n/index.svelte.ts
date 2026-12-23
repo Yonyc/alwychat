@@ -39,9 +39,27 @@ function systemLanguage(): string {
 export const languageChoice: string = (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE)) || "auto";
 /** The language in use: a code of LANGUAGES, also for dates and numbers. */
 export const locale: string = languageChoice === "auto" ? systemLanguage() : (supported(languageChoice) ?? "en");
-const catalog: Catalog = catalogs[locale] ?? {};
+const catalog: Catalog = locale === "fr" ? typeset(catalogs.fr) : (catalogs[locale] ?? {});
 const plurals = new Intl.PluralRules(locale);
 if (typeof document !== "undefined") document.documentElement.lang = locale;
+
+/** French puts a space before ? ! ; : % » and after «: a no-break one, so the sign never ends up
+ *  alone on the next line. The locale file keeps ordinary spaces; keys are left alone. */
+function typeset(texts: Catalog): Catalog {
+  const fix = (text: string) =>
+    text
+      .replace(/ ([?!;%])/g, "\u202f$1")
+      .replace(/ ([:»])/g, "\u00a0$1")
+      .replace(/« /g, "«\u00a0")
+      // A number and its unit: "15 min", "{size} Mo".
+      .replace(/([\d}]) (?=(?:h|min|s|i\/s|o|Ko|Mo|Mbit\/s)(?![\p{L}'’]))/gu, "$1\u00a0");
+  return Object.fromEntries(
+    Object.entries(texts).map(([key, entry]) => [
+      key,
+      typeof entry === "string" ? fix(entry) : Object.fromEntries(Object.entries(entry).map(([form, text]) => [form, fix(text)])),
+    ]),
+  );
+}
 
 /** Pick a language ("auto": the system's), saved on this device; the app reloads in it. */
 export function chooseLanguage(choice: string) {

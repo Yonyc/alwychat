@@ -79,10 +79,17 @@ enum Pending {
         room: String,
         on: bool,
     },
-    /// Read up to the newest message (sent as an unthreaded receipt).
+    /// Read up to the message that was the newest then (sent as an unthreaded receipt).
     Read {
         room: String,
         private: bool,
+        #[serde(default)]
+        newest: crate::timeline::Newest,
+    },
+    /// We opened a view-once photo: its sender's app deletes it once told.
+    Viewed {
+        room: String,
+        event: String,
     },
     /// Delete one of the messages.
     Redact {
@@ -109,6 +116,7 @@ impl Pending {
             Self::Unread { room, .. } => format!("unread|{room}"),
             Self::Mute { room, .. } => format!("mute|{room}"),
             Self::Read { room, .. } => format!("read|{room}"),
+            Self::Viewed { room, event } => format!("viewed|{room}|{event}"),
             Self::Redact { room, event } => format!("redact|{room}|{event}"),
         }
     }
@@ -153,6 +161,9 @@ fn fresh(target: &str) -> Option<Option<Value>> {
 
 /// What the server holds for `target` now (from a read, the sync, or our own write).
 fn note(target: String, value: Option<Value>) {
+    if is_timer(&target) {
+        remember(target.clone(), value.clone());
+    }
     let mut fresh = FRESH.lock().unwrap();
     let fresh = fresh.get_or_insert_with(HashMap::new);
     if fresh.len() > MAX_CACHED {
@@ -263,6 +274,20 @@ pub(crate) fn set_online(online: bool) {
     }
 }
 
+/// Before trying again: `pause`, or less if the connection comes back meanwhile.
+pub(crate) async fn wait_for_connection(pause: Duration) {
+    let was_offline = !online();
+    let step = Duration::from_secs(1);
+    let mut waited = Duration::ZERO;
+    while waited < pause {
+        crate::rt::sleep(step).await;
+        waited += step;
+        if was_offline && online() {
+            return;
+        }
+    }
+}
+
 pub(crate) fn online() -> bool {
     ONLINE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -294,11 +319,31 @@ pub(crate) fn later_mute(room: &Room, on: bool) {
 }
 
 /// Keep "read up to here" for later.
-pub(crate) fn later_read(room: &Room, private: bool) {
+pub(crate) fn later_read(room: &Room, private: bool, newest: crate::timeline::Newest) {
     enqueue(Pending::Read {
         room: room.room_id().to_string(),
         private,
+        newest,
     });
+}
+
+/// The chat was read offline and the server doesn't know yet: its messages aren't unread.
+pub(crate) fn read_waits(room_id: &str) -> bool {
+    let store = STORE.lock().unwrap();
+    store.as_ref().is_some_and(|s| {
+        s.outbox
+            .iter()
+            .any(|p| matches!(p, Pending::Read { room, .. } if room == room_id))
+    })
+}
+
+/// Tell the sender of a view-once message that we opened it; waits without a connection.
+pub(crate) async fn write_viewed(room: &Room, event: &str) -> Result<()> {
+    let pending = Pending::Viewed {
+        room: room.room_id().to_string(),
+        event: event.to_owned(),
+    };
+    send_or_wait(&room.client(), pending).await
 }
 
 /// Keep a message deletion for later.
@@ -365,11 +410,49 @@ fn waiting_value(target: &str) -> Option<Value> {
     })
 }
 
+/// A chat's state (empty key) as last heard, without asking the server: our own change still
+/// waiting, else the last answer or change seen. None: never asked, or there is none.
+pub(crate) fn known_state(room_id: &str, event_type: &str) -> Option<Value> {
+    let target = state_key(room_id, event_type, "");
+    waiting_value(&target).or_else(|| cached(&target))
+}
+
+/// [`known_state`] of every chat that has one.
+pub(crate) fn known_states(event_type: &str) -> HashMap<String, Value> {
+    let end = format!("|{event_type}|");
+    let rooms: Vec<String> = {
+        let store = STORE.lock().unwrap();
+        // (Waiting changes are in the cache too.)
+        store.as_ref().map_or_else(Vec::new, |s| {
+            s.cache
+                .keys()
+                .filter_map(|k| k.strip_prefix("state|")?.strip_suffix(&end))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+    };
+    rooms
+        .into_iter()
+        .filter_map(|room| Some((room.clone(), known_state(&room, event_type)?)))
+        .collect()
+}
+
+/// A chat's disappearing timers: always kept up to date on disk, so expired messages stay
+/// hidden before (and without) any answer from the server.
+fn is_timer(target: &str) -> bool {
+    target
+        .strip_suffix('|')
+        .is_some_and(|t| t.starts_with("state|") && t.ends_with(crate::names::DISAPPEARING))
+}
+
 fn cached(target: &str) -> Option<Value> {
     STORE.lock().unwrap().as_ref()?.cache.get(target).cloned()
 }
 
 fn remember(target: String, value: Option<Value>) {
+    let timer = is_timer(&target);
+    // "None" is an answer worth keeping here: the chat needn't be asked again.
+    let value = value.or_else(|| timer.then(|| serde_json::json!({})));
     let saved = {
         let mut store = STORE.lock().unwrap();
         let Some(store) = store.as_mut() else { return };
@@ -401,6 +484,9 @@ fn remember(target: String, value: Option<Value>) {
         (store.cache_path.clone(), Cache { values })
     };
     save(saved.0, &saved.1);
+    if timer {
+        crate::disappearing::note_change();
+    }
 }
 
 fn save(path: PathBuf, value: &impl Serialize) {
@@ -637,6 +723,7 @@ fn enqueue(pending: Pending) {
         (store.outbox_path.clone(), store.outbox.clone())
     };
     save(saved.0, &saved.1);
+    crate::disappearing::note_change();
 }
 
 async fn send(client: &Client, pending: &Pending) -> Result<()> {
@@ -725,29 +812,27 @@ async fn send_to_server(client: &Client, pending: &Pending) -> Result<()> {
                 });
             }
         }
-        Pending::Read { room: id, private } => {
-            use matrix_sdk::ruma::{
-                api::client::receipt::create_receipt::v3::ReceiptType,
-                events::receipt::ReceiptThread,
-            };
+        Pending::Read {
+            room: id,
+            private,
+            newest,
+        } => {
+            // Kept by an older version without the message: up to the newest one we have.
             let room = room(id)?;
-            let (cache, _handles) = room
-                .event_cache()
-                .await
-                .map_err(|e| Error::Timeline(e.to_string()))?;
-            let latest = cache
-                .rfind_map_event_in_memory_by(|e| e.event_id().map(|id| id.to_owned()))
-                .await
-                .map_err(|e| Error::Timeline(e.to_string()))?;
-            if let Some(latest) = latest {
-                let kind = if *private {
-                    ReceiptType::ReadPrivate
-                } else {
-                    ReceiptType::Read
-                };
-                room.send_single_receipt(kind, ReceiptThread::Unthreaded, latest)
-                    .await?;
+            let newest = match newest.event {
+                Some(_) => newest.clone(),
+                None => crate::timeline::newest_events(&room).await?,
+            };
+            if newest.event.is_some() {
+                crate::timeline::send_read(&room, *private, newest).await?;
             }
+        }
+        Pending::Viewed { room: id, event } => {
+            let relation = serde_json::json!({ "rel_type": "m.reference", "event_id": event });
+            let content = serde_json::json!({ "m.relates_to": relation });
+            room(id)?
+                .send_raw(crate::names::VIEW_ONCE_VIEWED, content)
+                .await?;
         }
         Pending::Redact { room: id, event } => {
             let event = matrix_sdk::ruma::OwnedEventId::try_from(event.as_str())
@@ -823,6 +908,38 @@ mod tests {
         assert_eq!(waiting(), 2);
         assert_eq!(waiting_flag("!r:x", "tag|m.favourite"), Some(true));
         assert_eq!(waiting_flag("!r:x", "tag|m.lowpriority"), None);
+        // Read offline: up to the message seen then, not whatever arrives meanwhile.
+        assert!(!read_waits("!r:x"));
+        let read = |event: &str| Pending::Read {
+            room: "!r:x".into(),
+            private: false,
+            newest: crate::timeline::Newest {
+                event: Some(event.try_into().unwrap()),
+                message: None,
+            },
+        };
+        enqueue(read("$1"));
+        enqueue(read("$2"));
+        assert!(read_waits("!r:x") && !read_waits("!other:x"));
+        assert_eq!(waiting(), 3);
+        // Each view-once photo opened is told, once, also after a restart.
+        let viewed = |event: &str| Pending::Viewed {
+            room: "!r:x".into(),
+            event: event.into(),
+        };
+        enqueue(viewed("$p1"));
+        enqueue(viewed("$p1"));
+        enqueue(viewed("$p2"));
+        assert_eq!(waiting(), 5);
+        let kept = serde_json::to_string(&viewed("$p1")).unwrap();
+        assert!(matches!(
+            serde_json::from_str(&kept).unwrap(),
+            Pending::Viewed { event, .. } if event == "$p1"
+        ));
+        // Written by an older version (no message): still understood.
+        let old: Pending =
+            serde_json::from_str(r#"{"kind":"read","room":"!r:x","private":true}"#).unwrap();
+        assert!(matches!(old, Pending::Read { newest, .. } if newest.event.is_none()));
         assert_eq!(
             waiting_value(&state_key("!r:x", "com.alwy.chat.room.theme", "")),
             Some(serde_json::json!({ "theme": "sunset" }))
@@ -850,5 +967,32 @@ mod fresh_tests {
             Some(Some(json!({"a": 1})))
         );
         assert_eq!(super::fresh("global|never.asked"), None);
+    }
+
+    #[test]
+    fn disappearing_timers_are_recognised() {
+        assert!(super::is_timer(
+            "state|!r:x|com.alwy.chat.room.disappearing|"
+        ));
+        assert!(!super::is_timer("state|!r:x|com.alwy.chat.room.theme|"));
+        assert!(!super::is_timer("room-data|!r:x|com.alwy.chat.draft"));
+    }
+
+    /// A chat's disappearing timer is read here for every message sent: a change (ours when
+    /// it's sent, others' from the sync) counts at once, on or off, even just after "no timer".
+    #[test]
+    fn a_change_replaces_the_answer_at_once() {
+        let timer = "state|!r:x|com.alwy.chat.room.disappearing|";
+        super::note(timer.into(), None);
+        super::note(
+            timer.into(),
+            Some(json!({"timer_ms": 3_600_000, "since": 1})),
+        );
+        assert_eq!(
+            super::fresh(timer).flatten().unwrap()["timer_ms"],
+            3_600_000
+        );
+        super::note(timer.into(), Some(json!({})));
+        assert_eq!(super::fresh(timer), Some(Some(json!({}))));
     }
 }

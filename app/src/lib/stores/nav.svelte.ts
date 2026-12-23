@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import type { RoomSummary } from "$lib/backend";
 
 // Opening a chat or space from anywhere (a profile's "Message", a new chat, an accepted invite).
@@ -6,6 +7,13 @@ import type { RoomSummary } from "$lib/backend";
 class Nav {
   /** A space to show in the Spaces tab (consumed by SpacesPane). */
   space = $state<string | null>(null);
+  /** Goes up each time a chat is asked for from elsewhere: whatever covers it closes, also when
+   *  it's the chat already open (a notification tapped with a photo in front). */
+  shown = $state(0);
+  /** ChatsScreen: a chat comes in front now. (Also called from effects: they mustn't follow it.) */
+  showing() {
+    untrack(() => this.shown++);
+  }
   #openChat: ((roomId: string) => void) | null = null;
   #showSpaces: (() => void) | null = null;
   #chatMenu: ((event: MouseEvent, room: RoomSummary, openSettings?: () => void) => void) | null = null;

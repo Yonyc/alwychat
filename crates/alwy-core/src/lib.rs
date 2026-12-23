@@ -7,6 +7,7 @@ pub mod applock;
 #[cfg(not(target_family = "wasm"))]
 pub mod autosave;
 pub mod blurhash;
+pub mod browser_offline;
 pub mod call_keys;
 pub mod custom;
 pub mod disappearing;

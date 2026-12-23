@@ -131,13 +131,7 @@ fn link_text_urls(html: &str) -> String {
             continue;
         }
         // The serializer escapes text: back to plain, linkify, escape again.
-        let plain = text
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&nbsp;", "\u{a0}")
-            .replace("&amp;", "&");
-        match linkify(&plain) {
+        match linkify(&unescape(text)) {
             // linkify turns line breaks into <br>; in HTML they're already tags of their own,
             // and a newline in the text is only a space (a literal `<` is escaped, so every
             // `<br>` here came from a newline).
@@ -146,6 +140,99 @@ fn link_text_urls(html: &str) -> String {
         }
     }
     out
+}
+
+/// What stands in for hidden (spoiler) text where a message is shown as plain text.
+const HIDDEN: &str = "▒▒▒▒";
+
+/// A formatted message as plain text, for the chat list and notifications: the words without
+/// Markdown's symbols, a line per paragraph or list item, spoilers kept hidden. `None` when it
+/// has no HTML version (or nothing readable in it).
+pub(crate) fn plain(body: Option<&FormattedBody>) -> Option<String> {
+    let body = body.filter(|f| f.format == MessageFormat::Html)?;
+    let html = SANITIZER.clean(&body.body).to_string();
+    let mut out = String::with_capacity(html.len());
+    // Inside a spoiler: how many <span> deep (its own closing tag ends it).
+    let mut spoiler = 0usize;
+    // Line breaks count inside <pre>, they're only spaces elsewhere.
+    let mut pre = false;
+    let mut rest = html.as_str();
+    while !rest.is_empty() {
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            if spoiler == 0 {
+                let text = unescape(&rest[..end]);
+                out.push_str(&if pre { text } else { text.replace('\n', " ") });
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let end = tag_end(rest);
+        let tag = &rest[..end];
+        rest = &rest[end..];
+        let closing = tag.starts_with("</");
+        let name: String = tag
+            .trim_start_matches(['<', '/'])
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        match (name.as_str(), closing) {
+            ("span", false) if spoiler > 0 => spoiler += 1,
+            ("span", false) if tag.contains(" data-mx-spoiler") => {
+                spoiler = 1;
+                out.push_str(HIDDEN);
+            }
+            ("span", true) => spoiler = spoiler.saturating_sub(1),
+            _ if spoiler > 0 => {}
+            // A custom emoji: its name.
+            ("img", _) => {
+                let alt = tag
+                    .split_once(" alt=\"")
+                    .and_then(|(_, a)| a.split('"').next());
+                out.push_str(&unescape(alt.unwrap_or_default()));
+            }
+            ("pre", _) => {
+                pre = !closing;
+                out.push('\n');
+            }
+            ("li", false) => out.push_str("\n• "),
+            ("td" | "th", true) => out.push(' '),
+            (
+                "br" | "hr" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+                | "ul" | "ol" | "li" | "tr" | "table" | "caption" | "details" | "summary",
+                _,
+            ) => out.push('\n'),
+            _ => {}
+        }
+    }
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "•")
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Length of the tag `html` starts with (a `>` inside an attribute doesn't end it).
+fn tag_end(html: &str) -> usize {
+    let mut quoted = false;
+    for (i, c) in html.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return i + 1,
+            _ => {}
+        }
+    }
+    html.len()
+}
+
+/// The serializer's escapes back to plain text.
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&amp;", "&")
 }
 
 /// Byte ranges of the http(s) URLs in plain text.
@@ -234,6 +321,32 @@ mod tests {
 
     fn clean(html: &str) -> Option<String> {
         formatted(Some(&FormattedBody::html(html)))
+    }
+
+    #[test]
+    fn previews_without_symbols() {
+        let plain = |html: &str| super::plain(Some(&FormattedBody::html(html)));
+        assert_eq!(
+            plain("<strong>bold</strong> &amp; <em>x</em> &lt;3").as_deref(),
+            Some("bold & x <3")
+        );
+        // Lines stay lines (the list shows the first one), the source's own breaks don't count.
+        assert_eq!(
+            plain("<p>one<br />\ntwo</p>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>").as_deref(),
+            Some("one\ntwo\n• a\n• b")
+        );
+        // Spoilers stay hidden, whatever is inside.
+        assert_eq!(
+            plain("he <span data-mx-spoiler=\"film\">d<span>i</span>es</span> at the end")
+                .as_deref(),
+            Some("he ▒▒▒▒ at the end")
+        );
+        assert_eq!(
+            plain("<mx-reply>quoted</mx-reply>hi <img src=\"mxc://a/b\" alt=\":a>b:\">").as_deref(),
+            Some("hi :a>b:")
+        );
+        assert_eq!(plain("<p></p>"), None);
+        assert_eq!(super::plain(None), None);
     }
 
     #[test]

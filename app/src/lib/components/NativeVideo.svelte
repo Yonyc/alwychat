@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { BACKDROP_MS, drawBackdrop } from "$lib/backdrop";
   import { nativeVideo, type Viewer } from "$lib/stores/nativeVideo.svelte";
 
   /** A camera or screen of a native call (Linux desktop), drawn from its JPEG frames. */
@@ -12,15 +13,12 @@
     frames: string;
     mirror?: boolean;
     contain?: boolean;
-    /** A blurred background behind the picture: drawn from a tiny copy, and never asks the engine
-     * for a bigger picture (the blur hides any detail). */
+    /** The soft background behind the picture (lib/backdrop.ts): never asks the engine for a
+     * bigger picture. */
     backdrop?: boolean;
     /** The picture's size changed. */
     onsize?: (w: number, h: number) => void;
   } = $props();
-
-  /** Backdrops are drawn this wide, then blurred and stretched by CSS. */
-  const BACKDROP_WIDTH = 96;
 
   let canvas = $state<HTMLCanvasElement>();
   $effect(() => {
@@ -29,6 +27,7 @@
     const ctx = el.getContext("2d");
     let sourceW = 0;
     let sourceH = 0;
+    let drawn = 0;
     const viewer: Viewer = {
       box: null,
       draw: (bitmap) => {
@@ -37,13 +36,17 @@
           sourceH = bitmap.height;
           onsize?.(bitmap.width, bitmap.height);
         }
-        const w = backdrop ? BACKDROP_WIDTH : bitmap.width;
-        const h = backdrop ? Math.max(1, Math.round((BACKDROP_WIDTH * bitmap.height) / bitmap.width)) : bitmap.height;
-        if (el.width !== w || el.height !== h) {
-          el.width = w;
-          el.height = h;
+        if (backdrop) {
+          const now = performance.now();
+          if (now - drawn < BACKDROP_MS - 10) return;
+          drawn = now;
+          return drawBackdrop(el, bitmap, bitmap.width, bitmap.height);
         }
-        ctx?.drawImage(bitmap, 0, 0, w, h);
+        if (el.width !== bitmap.width || el.height !== bitmap.height) {
+          el.width = bitmap.width;
+          el.height = bitmap.height;
+        }
+        ctx?.drawImage(bitmap, 0, 0);
       },
     };
     let visible = false;

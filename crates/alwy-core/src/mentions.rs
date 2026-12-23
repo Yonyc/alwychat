@@ -6,7 +6,10 @@ use matrix_sdk::{
         OwnedRoomId, OwnedUserId,
         events::{
             Mentions,
-            room::message::{FormattedBody, RoomMessageEventContentWithoutRelation},
+            room::message::{
+                FormattedBody, MessageType, RoomMessageEventContentWithoutRelation,
+                TextMessageEventContent,
+            },
         },
     },
 };
@@ -110,6 +113,21 @@ pub(crate) fn compose(
     content.add_mentions(mentions)
 }
 
+/// A photo's or file's caption, written like a message: its text and whom it notifies.
+pub(crate) fn caption(
+    body: &str,
+    mentions: &[MentionInput],
+) -> (Option<TextMessageEventContent>, Option<Mentions>) {
+    if body.trim().is_empty() {
+        return (None, None);
+    }
+    let content = compose(body, mentions);
+    match content.msgtype {
+        MessageType::Text(text) => (Some(text), content.mentions),
+        _ => (None, None),
+    }
+}
+
 /// `word` (ASCII, any case) on its own: not inside a longer word or a user ID.
 fn has_word(text: &str, word: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -148,8 +166,6 @@ impl crate::Core {
 
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::events::room::message::MessageType;
-
     use super::*;
 
     fn text(c: &RoomMessageEventContentWithoutRelation) -> (&str, Option<&str>) {
@@ -201,6 +217,22 @@ mod tests {
                 .contains(r#"<a href="https://matrix.to/#/@lea:example.org">Léa</a>"#)
         );
         assert_eq!(c.mentions.unwrap().user_ids.len(), 1);
+    }
+
+    #[test]
+    fn captions_notify_like_messages() {
+        let m = [MentionInput {
+            user_id: "@lea:example.org".into(),
+            text: "@Léa".into(),
+        }];
+        let (text, mentions) = caption("**look** @Léa", &m);
+        let text = text.unwrap();
+        assert_eq!(text.body, "**look** Léa");
+        assert!(text.formatted.unwrap().body.contains("matrix.to"));
+        assert_eq!(mentions.unwrap().user_ids.len(), 1);
+        assert!(caption("@room come", &[]).1.unwrap().room);
+        let (text, mentions) = caption("  ", &m);
+        assert!(text.is_none() && mentions.is_none());
     }
 
     #[test]

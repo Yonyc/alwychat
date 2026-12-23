@@ -14,6 +14,7 @@
   import EmojiPicker from "./EmojiPicker.svelte";
   import { call } from "$lib/stores/call.svelte";
   import { stored, asList } from "$lib/stored";
+  import { touchKeyboard } from "$lib/backend";
   import { hasReactionSound } from "$lib/soundboard/reactions";
 
   let { onClose }: { onClose: () => void } = $props();
@@ -89,13 +90,13 @@
     <h4>{tr("Custom")}</h4>
     <div class="grid">
       {#each mine as emoji (emoji)}
-        <SoundTile {emoji} label={tr("Custom")} sound={hasReactionSound(emoji)} onclick={() => react(emoji, emoji)} onHold={() => keep(mine.filter((e) => e !== emoji))} />
+        <SoundTile {emoji} bare label={emoji} sound={hasReactionSound(emoji)} onclick={() => react(emoji, emoji)} onHold={() => keep(mine.filter((e) => e !== emoji))} />
       {/each}
       <SoundTile add label={tr("Emoji")} onclick={() => (picking = true)}>
         {#snippet icon()}<Plus size={22} />{/snippet}
       </SoundTile>
     </div>
-    {#if mine.length}<p class="hint">{tr("Hold or right-click one to remove it.")}</p>{/if}
+    {#if mine.length}<p class="hint">{touchKeyboard ? tr("Hold one to remove it.") : tr("Right-click one to remove it.")}</p>{/if}
   {/if}
 </div>
 

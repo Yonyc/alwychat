@@ -17,16 +17,50 @@
   /** The row being dragged: where it started, how far it moved, where it would land. */
   let drag = $state<{ from: number; to: number; dy: number; height: number; startY: number; pointer: number } | null>(null);
 
+  // Held near the top or bottom edge, the page scrolls on by itself, so a row can go all the way
+  // in one go. A frame loop: a still finger sends no moves.
+  const EDGE = 64;
+  let scroller: HTMLElement | null = null;
+  let startScroll = 0;
+  let pointerY = 0;
+  let frame = 0;
+  function scrollStep() {
+    if (!drag || !scroller) return;
+    const box = scroller.getBoundingClientRect();
+    const past = pointerY < box.top + EDGE ? pointerY - box.top - EDGE : pointerY > box.bottom - EDGE ? pointerY - box.bottom + EDGE : 0;
+    // Not past the list's own ends: the row, carried along, would make the page longer for ever.
+    if (past && (past < 0 ? drag.to > 0 : drag.to < items.length - 1)) {
+      const before = scroller.scrollTop;
+      scroller.scrollTop += Math.max(-14, Math.min(14, past / 5));
+      if (scroller.scrollTop !== before) place();
+    }
+    frame = requestAnimationFrame(scrollStep);
+  }
+  $effect(() => () => cancelAnimationFrame(frame));
+
   function down(e: PointerEvent, index: number) {
     if (disabled || e.button > 0) return;
     const row = (e.currentTarget as HTMLElement).closest(".row") as HTMLElement;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     drag = { from: index, to: index, dy: 0, height: row.offsetHeight, startY: e.clientY, pointer: e.pointerId };
     navigator.vibrate?.(10);
+    scroller = row.closest<HTMLElement>(".body");
+    startScroll = scroller?.scrollTop ?? 0;
+    pointerY = e.clientY;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(scrollStep);
   }
   function move(e: PointerEvent) {
     if (!drag || e.pointerId !== drag.pointer) return;
-    const dy = e.clientY - drag.startY;
+    pointerY = e.clientY;
+    place();
+  }
+  /** The dragged row follows the pointer and what scrolled under it. */
+  function place() {
+    if (!drag) return;
+    const free = pointerY - drag.startY + (scroller?.scrollTop ?? 0) - startScroll;
+    const half = drag.height / 2;
+    const dy = Math.max(-drag.from * drag.height - half, Math.min((items.length - 1 - drag.from) * drag.height + half, free));
     const to = Math.max(0, Math.min(items.length - 1, drag.from + Math.round(dy / drag.height)));
     if (to !== drag.to) navigator.vibrate?.(5);
     drag = { ...drag, dy, to };
@@ -35,6 +69,7 @@
     if (!drag || e.pointerId !== drag.pointer) return;
     const { from, to } = drag;
     drag = null;
+    cancelAnimationFrame(frame);
     if (from !== to) commit(from, to);
   }
   function commit(from: number, to: number) {

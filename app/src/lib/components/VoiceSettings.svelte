@@ -1,21 +1,30 @@
 <script lang="ts">
   import { playCue, type CallCue } from "$lib/callSounds";
   import { tr } from "$lib/i18n/index.svelte";
+  import { percent } from "$lib/format";
   // Settings → Voice & video (after Discord's): devices, a mic test, audio processing,
   // push-to-talk key, camera with preview. Saved on this device (call preferences).
   import Mic from "@lucide/svelte/icons/mic";
   import Video from "@lucide/svelte/icons/video";
+  import Headphones from "@lucide/svelte/icons/headphones";
+  import { oneSidedNode } from "$lib/oneSidedMic";
   import { onDestroy } from "svelte";
-  import { bluetoothNames, isAndroid, nativeCameraPreview, nativeDevices, type NativeDevice } from "$lib/backend";
+  import { bluetoothNames, isAndroid, touchKeyboard, nativeCameraPreview, nativeDevices, type NativeDevice } from "$lib/backend";
   import { nativeVideo } from "$lib/stores/nativeVideo.svelte";
   import NativeVideo from "./NativeVideo.svelte";
   import { keyName } from "$lib/keys";
+  import { deviceError } from "$lib/deviceErrors";
+  import { friendlyError } from "$lib/errors";
   import { call, SCREEN_CHOICES, type CallPrefs, type ScreenCodec, type ScreenData, type ScreenQuality } from "$lib/stores/call.svelte";
 
   let inputs = $state<NativeDevice[]>([]);
   let outputs = $state<NativeDevice[]>([]);
   let cameras = $state<NativeDevice[]>([]);
+  /** The device lists couldn't be read / the mic test / the camera preview failed: each said
+   * next to its own control. */
   let error = $state<string | null>(null);
+  let micError = $state<string | null>(null);
+  let cameraError = $state<string | null>(null);
   // Browsers that can't route audio to another device (WebKit, Android) get no speaker list.
   const canPickOutput = $derived(call.native || (!isAndroid && "setSinkId" in HTMLMediaElement.prototype));
 
@@ -42,7 +51,7 @@
       outputs = of("audiooutput", tr("Speaker"));
       cameras = of("videoinput", tr("Camera"));
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
   void load();
@@ -68,9 +77,25 @@
   let testing = $state(false);
   let level = $state(0);
   let stopTest: (() => void) | null = null;
+  let testGain: GainNode | null = null;
+  // "Hear myself": the test's sound played back (what others get, after Microphone volume).
+  let hearing = $state(false);
+  let monitor: GainNode | null = null;
+  $effect(() => {
+    const on = hearing;
+    monitor?.gain.setTargetAtTime(on ? 1 : 0, monitor.context.currentTime, 0.02);
+  });
+  async function toggleListen() {
+    hearing = !hearing;
+    if (hearing && !testing) await toggleTest();
+  }
+  $effect(() => {
+    const v = call.prefs.micVolume;
+    testGain?.gain.setTargetAtTime(v, testGain.context.currentTime, 0.03);
+  });
   async function toggleTest() {
     if (testing) return endTest();
-    error = null;
+    micError = null;
     try {
       const p = call.prefs;
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -85,7 +110,27 @@
       const ctx = new AudioContext();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 1024;
-      ctx.createMediaStreamSource(stream).connect(analyser);
+      // The meter shows the level after "Microphone volume", as others will hear it.
+      const gain = ctx.createGain();
+      gain.gain.value = call.prefs.micVolume;
+      testGain = gain;
+      const source = ctx.createMediaStreamSource(stream);
+      // Same fix as in calls: a mic heard on one side only (UMC22 input 1) goes to both.
+      let fixed: AudioNode = source;
+      try {
+        fixed = source.connect(await oneSidedNode(ctx));
+      } catch {
+        // No AudioWorklet here: test the raw sound.
+      }
+      fixed.connect(gain).connect(analyser);
+      const out = ctx.createGain();
+      out.gain.value = hearing ? 1 : 0;
+      monitor = out;
+      gain.connect(out).connect(ctx.destination);
+      // The chosen speaker, where the browser can route audio (not WebKit / the native engine).
+      const sink = !call.native ? p.outputDevice : null;
+      const withSink = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+      if (sink && withSink.setSinkId) await withSink.setSinkId(sink).catch(() => {});
       const data = new Float32Array(analyser.fftSize);
       let frame = 0;
       const tick = () => {
@@ -103,16 +148,20 @@
         cancelAnimationFrame(frame);
         stream.getTracks().forEach((t) => t.stop());
         void ctx.close();
+        testGain = null;
+        monitor = null;
         level = 0;
       };
     } catch (e) {
-      error = e instanceof DOMException && e.name === "NotAllowedError" ? tr("AlwyChat isn't allowed to use the microphone") : String(e);
+      hearing = false;
+      micError = deviceError("microphone", e);
     }
   }
   function endTest() {
     stopTest?.();
     stopTest = null;
     testing = false;
+    hearing = false;
   }
 
   // ── Camera preview ──
@@ -121,13 +170,13 @@
   let nativePreview = $state(false);
   async function togglePreview() {
     if (preview || nativePreview) return endPreview();
-    error = null;
+    cameraError = null;
     if (call.native) {
       try {
         await nativeCameraPreview(true, call.prefs.cameraDevice, (key, jpeg) => nativeVideo.push(key, jpeg));
         nativePreview = true;
       } catch (e) {
-        error = tr("Camera: {e}", { e });
+        cameraError = deviceError("camera", e);
       }
       return;
     }
@@ -137,7 +186,7 @@
         video: !call.native && id ? { deviceId: { exact: id } } : true,
       });
     } catch (e) {
-      error = e instanceof DOMException && e.name === "NotAllowedError" ? tr("AlwyChat isn't allowed to use the camera") : `Camera: ${e}`;
+      cameraError = deviceError("camera", e);
     }
   }
   function endPreview() {
@@ -198,17 +247,41 @@
     </label>
   {/if}
 </div>
+{#if error}<p class="m-error">{error}</p>{/if}
 
 <div class="test">
-  <button class="m-btn" class:on={testing} onclick={toggleTest}><Mic size={16} />{testing ? tr("Stop test") : tr("Test microphone")}</button>
+  <button class="m-btn" class:plain={!testing} class:on={testing} aria-pressed={testing} onclick={toggleTest}><Mic size={16} />{testing ? tr("Stop test") : tr("Test microphone")}</button>
   <div class="meter" aria-label={tr("Microphone level")} role="meter" aria-valuenow={Math.round(level * 100)} aria-valuemin={0} aria-valuemax={100}>
     {#each Array(40) as _, i (i)}<span class:lit={testing && level * 40 > i} class:loud={i >= 32}></span>{/each}
   </div>
+  <button class="m-btn" class:plain={!hearing} class:on={hearing} aria-pressed={hearing} onclick={toggleListen} title={tr("Use headphones, or the speakers will echo")}>
+    <Headphones size={16} />{hearing ? tr("Stop hearing myself") : tr("Hear myself")}
+  </button>
 </div>
-<p class="m-hint">{tr("Speak: the bars should move. Changes apply to a call in progress too.")}</p>
+{#if micError}<p class="m-error" role="alert">{micError}</p>{/if}
+<!-- The Linux engine names devices in its own way: the web view can't open the same one. -->
+{#if call.native && (call.prefs.inputDevice || call.prefs.outputDevice)}
+  <p class="m-hint">{tr("This test uses your computer's default microphone and speaker, not the ones chosen above. Calls do use the chosen ones.")}</p>
+{/if}
+<div class="m-row slider">
+  <span class="m-text"><strong>{tr("Microphone volume")}</strong><small>{tr("Raise it if people hear you too quietly")}</small></span>
+  <input
+    class="cue-level"
+    type="range"
+    min="0"
+    max="4"
+    step="0.1"
+    value={call.prefs.micVolume}
+    aria-label={tr("Microphone volume")}
+    oninput={(e) => set({ micVolume: Number(e.currentTarget.value) })}
+    ondblclick={() => set({ micVolume: 1 })}
+  />
+  <span class="cue-value">{percent(call.prefs.micVolume)}</span>
+</div>
+<p class="m-hint">{tr("Speak: the bars should move. “Hear myself” plays your voice back as others will hear it (use headphones). Changes apply to a call in progress too.")}</p>
 
 <h3 class="m-section">{tr("Sounds")}</h3>
-<div class="m-row">
+<div class="m-row slider">
   <span class="m-text"><strong>{tr("Call sounds")}</strong><small>{tr("A sound when you or others join or leave, mute or deafen")}</small></span>
   <input
     class="cue-level"
@@ -221,7 +294,7 @@
     oninput={(e) => set({ callSoundLevel: Number(e.currentTarget.value) })}
     onchange={(e) => playCue("peerJoin", Number(e.currentTarget.value))}
   />
-  <span class="cue-value">{call.prefs.callSoundLevel < 0.01 ? tr("Off") : `${Math.round(call.prefs.callSoundLevel * 100)} %`}</span>
+  <span class="cue-value">{call.prefs.callSoundLevel < 0.01 ? tr("Off") : percent(call.prefs.callSoundLevel)}</span>
 </div>
 <div class="m-row join-sounds">
   <span class="m-text"><strong>{tr("Listen")}</strong><small>{tr("Tap one to hear it")}</small></span>
@@ -248,19 +321,20 @@
 
 <h3 class="m-section">{tr("Push to talk")}</h3>
 <label class="m-row toggle">
-  <span class="m-text"><strong>{tr("Push to talk")}</strong><small>{tr("Your mic is open only while you hold the talk button{value}", { value: isAndroid ? "" : " or the key below" })}</small></span>
+  <span class="m-text"><strong>{tr("Push to talk")}</strong><small>{touchKeyboard ? tr("Your mic is open only while you hold the talk button") : tr("Your mic is open only while you hold the talk button or the key below")}</small></span>
   <input type="checkbox" role="switch" checked={call.prefs.pushToTalk} onchange={(e) => call.setPushToTalk(e.currentTarget.checked)} />
 </label>
-{#if !isAndroid}
+{#if !touchKeyboard}
   <div class="m-row">
     <span class="m-text"><strong>{tr("Key")}</strong><small>{tr("Works while AlwyChat is the active window")}</small></span>
-    <button class="m-btn key" class:on={listening} onclick={() => (listening = !listening)}>
+    <button class="m-btn key" class:plain={!listening} class:on={listening} onclick={() => (listening = !listening)}>
       {listening ? tr("Press a key… (Esc to cancel)") : keyName(call.prefs.pttKey, call.prefs.pttKeyLabel)}
     </button>
   </div>
 {/if}
 
 {#if isAndroid}
+  <h3 class="m-section">{tr("During calls")}</h3>
   <label class="m-row toggle">
     <span class="m-text">
       <strong>{tr("Picture-in-picture")}</strong>
@@ -289,6 +363,7 @@
 {/if}
 
 {#if call.canShareScreen}
+  <h3 class="m-section">{tr("Screen sharing")}</h3>
   <label class="field">
     <span>{tr("Screen sharing starts with")}</span>
     <select class="m-input" value={call.prefs.screenDefault} onchange={(e) => call.setScreenDefault(e.currentTarget.value as ScreenQuality | "last")}>
@@ -335,12 +410,11 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video use:stream={preview} autoplay playsinline muted></video>
   {:else}
-    <button class="m-btn" onclick={togglePreview}><Video size={16} />{tr("Preview camera")}</button>
+    <button class="m-btn plain" onclick={togglePreview}><Video size={16} />{tr("Preview camera")}</button>
   {/if}
 </div>
-{#if preview || nativePreview}<button class="m-btn" onclick={endPreview}>{tr("Stop preview")}</button>{/if}
-
-{#if error}<p class="m-error">{error}</p>{/if}
+{#if preview || nativePreview}<button class="m-btn plain" onclick={endPreview}>{tr("Stop preview")}</button>{/if}
+{#if cameraError}<p class="m-error" role="alert">{cameraError}</p>{/if}
 
 <style>
   .pair {
@@ -354,6 +428,13 @@
     gap: 6px;
     min-width: 0;
   }
+  .field + .field,
+  .m-hint + .field {
+    margin-top: 14px;
+  }
+  .pair > .field {
+    margin-top: 0;
+  }
   .field > span {
     font-size: 0.85rem;
     font-weight: 600;
@@ -363,8 +444,9 @@
   }
   .test {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 14px;
+    gap: 10px 14px;
     margin-top: 16px;
   }
   .m-btn {
@@ -379,6 +461,7 @@
   }
   .meter {
     flex: 1;
+    min-width: 160px;
     display: flex;
     gap: 3px;
     height: 22px;
@@ -419,6 +502,23 @@
     height: 100%;
     object-fit: cover;
     transform: scaleX(-1);
+  }
+  /* Option names are whole sentences here: two lines rather than "Volume du m…". On narrow
+     screens the slider gets a line of its own. */
+  .m-row > .m-text > strong {
+    white-space: normal;
+  }
+  @media (max-width: 480px) {
+    .m-row.slider {
+      flex-wrap: wrap;
+      gap: 8px 14px;
+    }
+    .m-row.slider > .m-text {
+      flex-basis: 100%;
+    }
+    .m-row.slider > .cue-level {
+      flex: 1;
+    }
   }
   .cue-level {
     width: min(160px, 35vw);

@@ -6,8 +6,11 @@ const TYPES = ["audio/ogg;codecs=opus", "audio/webm;codecs=opus", "audio/webm", 
 const SAMPLE_MS = 50;
 /** Element caps voice messages too; keeps uploads small. */
 export const MAX_RECORDING_MS = 15 * 60 * 1000;
+/** A recording this long isn't thrown away without a way to get it back. */
+export const WORTH_KEEPING_MS = 5_000;
 
 export interface Recording {
+  id: string;
   blob: Blob;
   mime: string;
   durationMs: number;
@@ -20,6 +23,9 @@ export class VoiceRecorder {
   elapsedMs = $state(0);
   /** Recent loudness (0–1), newest last, for the live waveform. */
   levels = $state<number[]>([]);
+
+  /** Stopped by itself at the longest length: the recording is handed over here. */
+  onFull: ((r: Recording) => void) | null = null;
 
   #recorder: MediaRecorder | null = null;
   #stream: MediaStream | null = null;
@@ -59,6 +65,7 @@ export class VoiceRecorder {
       const durationMs = Math.round(performance.now() - this.#startedAt);
       const type = recorder.mimeType || mime || "audio/webm";
       const result: Recording = {
+        id: crypto.randomUUID(),
         blob: new Blob(this.#chunks, { type }),
         mime: type,
         durationMs,
@@ -79,7 +86,7 @@ export class VoiceRecorder {
       this.#samples.push(level);
       this.levels = [...this.levels.slice(-59), level];
       this.elapsedMs = performance.now() - this.#startedAt;
-      if (this.elapsedMs >= MAX_RECORDING_MS) void this.stop();
+      if (this.elapsedMs >= MAX_RECORDING_MS) void this.stop().then((r) => r && this.onFull?.(r));
     }, SAMPLE_MS);
   }
 
@@ -91,6 +98,14 @@ export class VoiceRecorder {
     recorder.stop();
     this.#release();
     return done;
+  }
+
+  /** Not sent and not deleted on purpose (chat left, Escape…): a few seconds are thrown away,
+   * more is handed back. */
+  leave(): Promise<Recording | null> {
+    if (this.recording && this.elapsedMs >= WORTH_KEEPING_MS) return this.stop();
+    this.cancel();
+    return Promise.resolve(null);
   }
 
   /** Throw the recording away. */

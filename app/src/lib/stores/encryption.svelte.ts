@@ -31,6 +31,12 @@ class Encryption {
   helping = $state(false);
   /** The unlock sheet is open. */
   sheetOpen = $state(false);
+  /** It opens on the recovery key field (Settings → Security). */
+  sheetOnKey = false;
+  enterKey() {
+    this.sheetOnKey = true;
+    this.sheetOpen = true;
+  }
 
   /** This device isn't verified: encrypted messages may be unreadable (the chat list banner). */
   get locked() {
@@ -51,12 +57,24 @@ class Encryption {
    * owner never showed they saved it (the app was closed on the key: a new one is made). */
   get mustSaveRecovery() {
     const s = this.status;
-    if (!s || !s.device_verified) return false;
+    if (!s || !s.device_verified || this.#postponed) return false;
     return s.recovery === "disabled" || this.#unconfirmed;
   }
   /** Opened by hand (Settings → Security: "Make a new recovery key"). */
   recoveryOpen = $state(false);
   #unconfirmed = $state(stored(PENDING_KEY) === "1");
+
+  /** A key was made (or nearly) and never confirmed as saved: a new one will replace it. */
+  get recoveryUnfinished() {
+    return this.#unconfirmed;
+  }
+  /** Making the key failed (server or network): the chats open anyway, this time. Not kept, so
+   * the screen is back at the next start. Only offered after a real failure. */
+  #postponed = $state(false);
+  postponeRecovery() {
+    this.#postponed = true;
+    this.recoveryOpen = false;
+  }
 
   /** About to make a key: until `recoverySaved`, the screen comes back (even after a restart). */
   recoveryPending() {
@@ -90,6 +108,7 @@ class Encryption {
     this.verification = null;
     this.sheetOpen = false;
     this.recoveryOpen = false;
+    this.#postponed = false;
     // Signed out: the next account starts clean.
     this.#unconfirmed = false;
     store(PENDING_KEY, null);

@@ -16,7 +16,7 @@
 
 import { suspendWhenQuiet } from "./audioIdle";
 
-export type CallCue = "join" | "leave" | "peerJoin" | "peerLeave" | "mute" | "unmute" | "deafen" | "undeafen" | "screen";
+export type CallCue = "join" | "leave" | "peerJoin" | "peerLeave" | "mute" | "unmute" | "deafen" | "undeafen" | "screen" | "waiting";
 
 interface Cue {
   /** Note frequencies (Hz), in order. */
@@ -49,6 +49,8 @@ const CUES: Record<CallCue, Cue> = {
   undeafen: { notes: [A3, A3], step: 0.1, fade: 0.035, gain: 0.95, bend: 1.4 },
   // Someone shares their screen.
   screen: { notes: [A4, D5], step: 0.07, fade: 0.08, gain: 0.7 },
+  // Someone calls while we're in a call: twice the same fifth, softly (once, never a ringtone).
+  waiting: { notes: [D4, A4, D4, A4], step: 0.13, fade: 0.11, gain: 0.8 },
 };
 
 /** How loud a slider position sounds: hearing is logarithmic, so sliders follow a curve
@@ -132,4 +134,74 @@ export function playCue(name: CallCue, volume = 1) {
   } catch {
     // No audio output available: cues are a nicety.
   }
+}
+
+// ── Ringback: what the caller hears while somebody is being called and nobody is there yet.
+// One long, low, steady note every few seconds, like a phone line's: nothing of the ringtone's
+// quick high chime. Played like the cues (same volume slider, same output, never into the call).
+const RINGBACK_EVERY = 4000;
+/** Length of the tone (s), and the two notes it's made of: A, with a quiet A below it. */
+const RINGBACK_TONE = 1.2;
+const RINGBACK_NOTES = [[A4, 0.26], [A3, 0.12]] as const;
+let ringback: { timer: ReturnType<typeof setInterval> | undefined; out: GainNode | null; volume: number } | null = null;
+
+function ringbackTone() {
+  const mine = ringback;
+  if (!mine || mine.volume <= 0.001) return;
+  try {
+    context ??= new AudioContext();
+    const ctx = context;
+    const play = () => {
+      // Stopped while the audio was still waking up.
+      if (ringback !== mine) return;
+      const start = ctx.currentTime + 0.03;
+      if (!mine.out) {
+        mine.out = ctx.createGain();
+        mine.out.connect(chain(ctx));
+      }
+      level!.gain.setValueAtTime(loudness(mine.volume), start);
+      for (const [freq, share] of RINGBACK_NOTES) {
+        const osc = ctx.createOscillator();
+        const env = ctx.createGain();
+        osc.frequency.value = freq;
+        env.gain.setValueAtTime(0, start);
+        env.gain.linearRampToValueAtTime(share, start + 0.08);
+        env.gain.setValueAtTime(share, start + RINGBACK_TONE - 0.25);
+        env.gain.linearRampToValueAtTime(0, start + RINGBACK_TONE);
+        osc.connect(env).connect(mine.out);
+        osc.start(start);
+        osc.stop(start + RINGBACK_TONE + 0.05);
+      }
+    };
+    if (ctx.state === "running") play();
+    else ctx.resume().then(play, () => {});
+    // Kept awake from one tone to the next.
+    suspendWhenQuiet(ctx, RINGBACK_EVERY / 1000 + 2);
+  } catch {
+    // No audio output available.
+  }
+}
+
+/** Ring in the caller's ear until `stopRingback()`; called again, it only changes the volume. */
+export function startRingback(volume: number) {
+  if (ringback) return void (ringback.volume = volume);
+  const mine = (ringback = { timer: undefined as ReturnType<typeof setInterval> | undefined, out: null, volume });
+  // The first tone after the "you joined" cue.
+  mine.timer = setTimeout(() => {
+    ringbackTone();
+    mine.timer = setInterval(ringbackTone, RINGBACK_EVERY);
+  }, 700);
+}
+
+/** Silent at once, also in the middle of a tone. */
+export function stopRingback() {
+  if (!ringback) return;
+  const { timer, out } = ringback;
+  ringback = null;
+  // (One of the two, whichever is pending: they share their numbering.)
+  clearTimeout(timer);
+  clearInterval(timer);
+  if (!out || !context) return;
+  out.gain.setTargetAtTime(0, context.currentTime, 0.015);
+  setTimeout(() => out.disconnect(), 200);
 }

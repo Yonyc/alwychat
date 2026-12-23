@@ -1,10 +1,14 @@
 <script lang="ts">
   // Settings → Chats & media → Emoji & stickers: our own pack (MSC2545, synced in account data,
   // usable in FluffyChat / Cinny / Nheko too), and the packs we can use but not change.
-  import { tr, trn } from "$lib/i18n/index.svelte";
+  import { tr, trc, trn } from "$lib/i18n/index.svelte";
   import Plus from "@lucide/svelte/icons/plus";
   import Trash2 from "@lucide/svelte/icons/trash-2";
-  import { addOwnEmote, removeOwnEmote, uploadEmote } from "$lib/backend";
+  import { addOwnEmote, removeOwnEmote, uploadEmote, type Emote } from "$lib/backend";
+  import { onBack } from "$lib/back.svelte";
+  import { friendlyError } from "$lib/errors";
+  import { contextMenu } from "$lib/stores/menu.svelte";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import { emotes } from "$lib/stores/emotes.svelte";
   import { mediaUrl } from "$lib/media";
   import { pickEmoteImage, type PickedEmote } from "$lib/pickImage";
@@ -21,7 +25,49 @@
   const own = $derived(emotes.packs.find((p) => p.editable));
   const others = $derived(emotes.packs.filter((p) => !p.editable));
 
+  const trimmed = (code: string) => code.trim().replace(/^:|:$/g, "");
   const valid = (code: string) => /^[\p{L}\p{N}_-]{1,64}$/u.test(code);
+
+  /** Why this name can't be used, or null. (Capitals: other apps tell :Blob: from :blob:, people
+   * don't. `was`: the emoji being renamed, which may change only its capitals.) */
+  function problem(code: string, was?: string): string | null {
+    if (code.length > 64) return tr("This name is too long (64 characters at most)");
+    if (!valid(code)) return tr("Use letters, numbers, _ or - (no spaces)");
+    const taken = own?.emotes.some((e) => e.shortcode !== was && e.shortcode.toLowerCase() === code.toLowerCase());
+    return taken ? tr(":{code}: is already used", { code }) : null;
+  }
+
+  // Back closes the form, not the page with the picture in it.
+  const formOpen = $derived(!!adding);
+  $effect(() => {
+    if (formOpen) return onBack(cancel);
+  });
+
+  /** Renaming one of ours: the old name, and the new one being typed. */
+  let renaming = $state<{ was: Emote; name: string } | null>(null);
+  const renameOpen = $derived(!!renaming);
+  $effect(() => {
+    if (renameOpen) return onBack(() => ((renaming = null), (error = null)));
+  });
+  async function rename() {
+    if (!renaming) return;
+    const { was, name } = renaming;
+    const code = trimmed(name);
+    if (code === was.shortcode) return void (renaming = null);
+    if ((error = problem(code, was.shortcode))) return;
+    busy = true;
+    try {
+      // The new one first: if the second step fails, nothing is lost.
+      await addOwnEmote(code, was.url, was.info, was.emoticon, was.sticker);
+      await removeOwnEmote(was.shortcode);
+      renaming = null;
+      await emotes.load(null, true);
+    } catch (e) {
+      error = friendlyError(e);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function add(kind: "emoticon" | "sticker") {
     error = null;
@@ -30,15 +76,14 @@
       if (!image) return;
       adding = { image, shortcode: "", emoticon: kind === "emoticon", sticker: kind === "sticker" };
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 
   async function save() {
     if (!adding) return;
-    const code = adding.shortcode.trim().replace(/^:|:$/g, "");
-    if (!valid(code)) return void (error = tr("Use letters, numbers, _ or - (no spaces)"));
-    if (own?.emotes.some((e) => e.shortcode === code)) return void (error = tr(":{code}: is already used", { code }));
+    const code = trimmed(adding.shortcode);
+    if ((error = problem(code))) return;
     busy = true;
     error = null;
     try {
@@ -49,7 +94,7 @@
       adding = null;
       await emotes.load(null, true);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = false;
     }
@@ -58,15 +103,27 @@
   function cancel() {
     if (adding) URL.revokeObjectURL(adding.image.preview);
     adding = null;
+    error = null;
   }
 
-  async function remove(code: string) {
+  async function remove(e: Emote) {
     error = null;
     try {
-      await removeOwnEmote(code);
+      await removeOwnEmote(e.shortcode);
       await emotes.load(null, true);
+      contextMenu.flash(tr(":{code}: is removed", { code: e.shortcode }), {
+        label: trc("toast", "Undo"),
+        run: async () => {
+          try {
+            await addOwnEmote(e.shortcode, e.url, e.info, e.emoticon, e.sticker);
+            await emotes.load(null, true);
+          } catch (err) {
+            contextMenu.flash(friendlyError(err));
+          }
+        },
+      });
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 </script>
@@ -75,21 +132,22 @@
   <p class="m-hint">{tr("Your own emoji and stickers, on all your devices. Type :name: in a message, or pick them from the emoji panel. FluffyChat and Cinny show them too.")}</p>
 
   {#if adding}
-    <div class="adding">
+    <form class="adding" onsubmit={(e) => (e.preventDefault(), save())}>
       <img src={adding.image.preview} alt="" class:sticker={adding.sticker && !adding.emoticon} />
       <label class="field">
         <span>{tr("Name")}</span>
-        <input class="m-input" bind:value={adding.shortcode} placeholder="party_parrot" autocapitalize="off" spellcheck="false" />
+        <!-- svelte-ignore a11y_autofocus -->
+        <input class="m-input" bind:value={adding.shortcode} placeholder="party_parrot" autocapitalize="off" autocomplete="off" spellcheck="false" autofocus />
       </label>
       <label class="check"><input type="checkbox" bind:checked={adding.emoticon} />{tr("Emoji (in text)")}</label>
       <label class="check"><input type="checkbox" bind:checked={adding.sticker} />{tr("Sticker")}</label>
       <div class="buttons">
-        <button class="m-btn" onclick={cancel}>{tr("Cancel")}</button>
-        <button class="m-btn primary" disabled={busy || !adding.shortcode.trim() || (!adding.emoticon && !adding.sticker)} onclick={save}>
+        <button type="button" class="m-btn plain" onclick={cancel}>{tr("Cancel")}</button>
+        <button class="m-btn" disabled={busy || !adding.shortcode.trim() || (!adding.emoticon && !adding.sticker)}>
           {busy ? tr("Saving…") : tr("Add")}
         </button>
       </div>
-    </div>
+    </form>
   {:else}
     <div class="buttons">
       <button class="m-btn" onclick={() => add("emoticon")}><Plus size={16} />{tr("Add an emoji")}</button>
@@ -104,8 +162,17 @@
       {#each own.emotes as e (e.shortcode)}
         <li>
           <img src={mediaUrl(e.url, 64)} alt="" />
+          {#if renaming?.was.shortcode === e.shortcode}
+            <form class="rename" onsubmit={(ev) => (ev.preventDefault(), rename())}>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input class="m-input" bind:value={renaming.name} aria-label={tr("Name")} autocapitalize="off" autocomplete="off" spellcheck="false" autofocus />
+              <button class="m-btn" disabled={busy || !renaming.name.trim()}>{tr("Save")}</button>
+            </form>
+          {:else}
           <span>:{e.shortcode}:<small>{e.emoticon && e.sticker ? tr("Emoji & sticker") : e.sticker ? tr("Sticker") : tr("Emoji")}</small></span>
-          <button class="icon" onclick={() => remove(e.shortcode)} aria-label={tr("Remove :{code}:", { code: e.shortcode })}><Trash2 size={16} /></button>
+          <button class="icon" onclick={() => ((renaming = { was: e, name: e.shortcode }), (error = null))} aria-label={tr("Rename :{code}:", { code: e.shortcode })} title={tr("Rename")}><Pencil size={16} /></button>
+          <button class="icon" onclick={() => remove(e)} aria-label={tr("Remove :{code}:", { code: e.shortcode })} title={tr("Remove")}><Trash2 size={16} /></button>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -136,16 +203,18 @@
     align-items: center;
     gap: 6px;
   }
-  .m-btn.primary {
-    background: var(--accent);
-    color: #fff;
+  .rename {
+    display: flex;
+    flex: 1;
+    gap: 8px;
+    min-width: 0;
   }
   .adding {
     display: grid;
     gap: 10px;
     padding: 12px;
     border-radius: 14px;
-    background: var(--surface-2);
+    background: var(--surface);
   }
   .adding img {
     width: 64px;
@@ -204,8 +273,8 @@
   .icon {
     display: grid;
     place-items: center;
-    width: 34px;
-    height: 34px;
+    width: 40px;
+    height: 40px;
     border: 0;
     border-radius: 50%;
     background: none;

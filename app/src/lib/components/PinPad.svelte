@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { tr } from "$lib/i18n/index.svelte";
+  import { tr, trn } from "$lib/i18n/index.svelte";
+  import { friendlyError } from "$lib/errors";
   import Delete from "@lucide/svelte/icons/delete";
   import Fingerprint from "@lucide/svelte/icons/fingerprint";
   import ScanFace from "@lucide/svelte/icons/scan-face";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
 
   /**
-   * A PIN keypad (also typed on a keyboard). `onSubmit` returns an error to show, or null when
-   * accepted; the dots clear either way.
+   * A PIN keypad (also typed on a keyboard). `onSubmit` returns an error to show, null when
+   * accepted, or `{ wait }` = no PIN is taken for that many seconds; the dots clear either way.
    */
+  type Answer = string | null | { wait: number };
   let {
     title,
     hint = null,
@@ -21,41 +23,68 @@
     /** Shows the fingerprint / face key. */
     biometry?: "fingerprint" | "face" | null;
     onBiometric?: () => void;
-    onSubmit: (pin: string) => Promise<string | null> | string | null;
+    onSubmit: (pin: string) => Promise<Answer> | Answer;
   } = $props();
 
+  let pad = $state<HTMLElement>();
   const MAX = 12;
   let pin = $state("");
   let error = $state<string | null>(null);
   let busy = $state(false);
   let shake = $state(false);
 
+  const useBiometry = $derived(biometry === "face" ? tr("Use your face") : tr("Use your fingerprint"));
+  /** Too many wrong PINs: when the next one is taken, and what's left of it. */
+  let waitUntil = $state(0);
+  let left = $state(0);
+  $effect(() => {
+    if (!waitUntil) return;
+    const count = () => {
+      left = Math.max(0, Math.ceil((waitUntil - Date.now()) / 1000));
+      if (!left) waitUntil = 0;
+    };
+    count();
+    const timer = setInterval(count, 500);
+    return () => clearInterval(timer);
+  });
+  const waiting = $derived(waitUntil > 0);
+  const wait = $derived(left < 90 ? tr("{n} s", { n: left }) : tr("{n} min", { n: Math.ceil(left / 60) }));
+
   function press(digit: string) {
-    if (busy || pin.length >= MAX) return;
+    if (busy || waiting || pin.length >= MAX) return;
     error = null;
     pin += digit;
   }
 
   async function submit() {
-    if (busy || pin.length < 4) return;
+    if (busy || waiting || pin.length < 4) return;
     busy = true;
     const tried = pin;
     pin = "";
     try {
-      error = await onSubmit(tried);
+      const answer = await onSubmit(tried);
+      if (answer && typeof answer === "object") {
+        left = answer.wait;
+        waitUntil = Date.now() + answer.wait * 1000;
+      } else error = answer;
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = false;
     }
-    if (error) {
+    if (error || waiting) {
       shake = true;
       setTimeout(() => (shake = false), 400);
       navigator.vibrate?.(60);
     }
   }
 
-  function onKeydown(e: KeyboardEvent) {
+  /** A key press (the lock screen, which takes every key itself, passes them on). */
+  export function onKeydown(e: KeyboardEvent) {
+    if (e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+    // Enter or Space on another button on the screen presses that one.
+    const button = (e.target as Element | null)?.closest?.("button");
+    if (button && !pad?.contains(button)) return;
     if (/^\d$/.test(e.key)) press(e.key);
     else if (e.key === "Backspace") pin = pin.slice(0, -1);
     else if (e.key === "Enter") void submit();
@@ -66,26 +95,28 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="pad">
+<div class="pad" bind:this={pad}>
   <h2>{title}</h2>
-  <p class="hint" class:error={!!error}>{error ?? hint ?? " "}</p>
-  <div class="dots" class:shake aria-label={tr("{length} digits entered", { length: pin.length })}>
+  <p class="hint" class:error={!!error || waiting} role="status">
+    {waiting ? tr("Too many tries. Try again in {time}.", { time: wait }) : (error ?? hint ?? "\u00a0")}
+  </p>
+  <div class="dots" class:shake aria-label={trn(pin.length, "{n} digit entered", "{n} digits entered")}>
     {#each Array(Math.max(4, pin.length)) as _, i (i)}
       <span class:on={i < pin.length}></span>
     {/each}
   </div>
   <div class="keys">
     {#each ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as d (d)}
-      <button onclick={() => press(d)}>{d}</button>
+      <button onclick={() => press(d)} disabled={waiting}>{d}</button>
     {/each}
     {#if biometry && onBiometric}
-      <button class="icon" onclick={onBiometric} aria-label={tr("Use {biometry}", { biometry: biometry })}>
+      <button class="icon" onclick={onBiometric} aria-label={useBiometry} title={useBiometry}>
         {#if biometry === "face"}<ScanFace size={26} />{:else}<Fingerprint size={26} />{/if}
       </button>
     {:else}
       <button class="icon" onclick={() => (pin = pin.slice(0, -1))} aria-label={tr("Delete")} disabled={!pin}><Delete size={24} /></button>
     {/if}
-    <button onclick={() => press("0")}>0</button>
+    <button onclick={() => press("0")} disabled={waiting}>0</button>
     {#if pin.length >= 4}
       <button class="icon go" onclick={submit} aria-label={tr("OK")} disabled={busy}><ArrowRight size={24} /></button>
     {:else if biometry && onBiometric}
@@ -182,5 +213,24 @@
   }
   .keys button:disabled {
     opacity: 0.35;
+  }
+  /* A low window (or a phone on its side): everything still fits. */
+  @media (max-height: 600px) {
+    .pad {
+      gap: 8px;
+    }
+    .dots {
+      margin: 2px 0 8px;
+    }
+    .keys {
+      grid-template-columns: repeat(3, 52px);
+      gap: 8px 24px;
+    }
+    .keys button,
+    .keys span {
+      width: 52px;
+      height: 52px;
+      font-size: 1.3rem;
+    }
   }
 </style>

@@ -15,7 +15,10 @@ use matrix_sdk::{
         api::client::state::get_state_events,
         events::{
             AnyMessageLikeEventContent, GlobalAccountDataEventType,
-            room::message::{FormattedBody, MessageType, RoomMessageEventContentWithoutRelation},
+            room::message::{
+                FormattedBody, MessageType, Relation, RoomMessageEventContentWithoutRelation,
+            },
+            sticker::StickerEventContent,
         },
         serde::Raw,
     },
@@ -212,21 +215,29 @@ impl crate::Core {
         url: &str,
         body: &str,
         info: Option<Value>,
+        reply_to: Option<&str>,
     ) -> Result<()> {
         if !url.starts_with("mxc://") {
             return Err(Error::InvalidMedia(url.to_owned()));
         }
-        let timeline = self.timeline(room_id)?;
+        let timeline = self.sending_timeline(room_id).await?;
         let content =
             json!({ "body": body, "url": url, "info": info.unwrap_or_else(|| json!({})) });
         let content = Raw::new(&content)?.cast_unchecked();
-        let content = AnyMessageLikeEventContent::Sticker(
-            content
-                .deserialize()
-                .map_err(|e| Error::InvalidMedia(e.to_string()))?,
-        );
+        let mut content: StickerEventContent = content
+            .deserialize()
+            .map_err(|e| Error::InvalidMedia(e.to_string()))?;
+        let mut extra = None;
+        if let Some(reply) = crate::timeline::Answer::to(&timeline, room_id, reply_to).await? {
+            content.relates_to = match reply.relation {
+                Relation::Reply(r) => Some(Relation::Reply(r)),
+                Relation::Thread(t) => Some(Relation::Thread(t)),
+                _ => None,
+            };
+            extra = reply.mentions;
+        }
         timeline
-            .send(content)
+            .send_with_extra_content(AnyMessageLikeEventContent::Sticker(content), extra)
             .await
             .map_err(|e| Error::Timeline(e.to_string()))?;
         Ok(())
@@ -241,8 +252,8 @@ impl crate::Core {
         emoticon: bool,
         sticker: bool,
     ) -> Result<()> {
-        let code =
-            clean_shortcode(shortcode).ok_or_else(|| Error::InvalidMedia("shortcode".into()))?;
+        let code = clean_shortcode(shortcode)
+            .ok_or_else(|| Error::Timeline("the emoji needs a name".into()))?;
         let mut usage = Vec::new();
         if emoticon {
             usage.push("emoticon");

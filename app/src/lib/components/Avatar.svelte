@@ -45,8 +45,25 @@
   // Stable per-name hue so fallbacks are colourful but consistent.
   const hue = $derived([...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7));
 
+  /** The lightest `l` (%) up to `most` where white letters stay readable (3:1): yellow and green
+   *  are far brighter to the eye than blue at the same lightness. */
+  function readable(h: number, s: number, most: number): number {
+    for (let l = most; l > 25; l--) {
+      const channel = (n: number) => {
+        const k = (n + (h % 360) / 30) % 12;
+        const v = l / 100 - (s / 100) * Math.min(l / 100, 1 - l / 100) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      };
+      if (0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(4) <= 0.3) return l;
+    }
+    return 25;
+  }
+
+  // (Derived: only when it really changes, not each time the row it comes from is replaced; the
+  // photo wouldn't load again, and count as not loaded.)
+  const photo = $derived(mxc);
   $effect(() => {
-    mxc; // retry when the avatar changes
+    void photo; // retry when the avatar changes
     failed = false;
     loaded = false;
     attempt = 0;
@@ -62,14 +79,17 @@
   style:width="{size}px"
   style:height="{size}px"
   style:font-size="{size * 0.4}px"
-  style:--h={hue}
+  style:--from="hsl({hue} 70% {readable(hue, 70, 58)}%)"
+  style:--to="hsl({hue + 40} 75% {readable(hue + 40, 75, 52)}%)"
 >
-  {#if saved && !src}
-    <Bookmark size={size * 0.46} fill="currentColor" />
-  {:else if src}
+  <!-- Initials until the photo is there (slow or unreachable: they stay), the photo over them. -->
+  {#if !(loaded && src)}
+    <span class="fallback" class:waiting={!!src}>
+      {#if saved}<Bookmark size={size * 0.46} fill="currentColor" />{:else}{initials(name)}{/if}
+    </span>
+  {/if}
+  {#if src}
     <img {src} alt="" loading="lazy" decoding="async" onload={() => (loaded = true)} onerror={onError} />
-  {:else}
-    {initials(name)}
   {/if}
 </div>
 
@@ -90,11 +110,28 @@
     place-items: center;
     font-weight: 600;
     color: white;
-    background: linear-gradient(135deg, hsl(var(--h) 70% 58%), hsl(calc(var(--h) + 40) 75% 52%));
+    background: linear-gradient(135deg, var(--from), var(--to));
     user-select: none;
   }
   .avatar.loaded {
     background: none;
+  }
+  .fallback,
+  img {
+    grid-area: 1 / 1;
+  }
+  .fallback {
+    display: grid;
+    place-items: center;
+  }
+  /* A photo that comes at once doesn't flash letters first. */
+  .fallback.waiting {
+    animation: appear 0.15s 0.25s both;
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+    }
   }
   img {
     width: 100%;

@@ -6,6 +6,8 @@
   import Clock from "@lucide/svelte/icons/clock";
   import CalendarClock from "@lucide/svelte/icons/calendar-clock";
   import { onBack } from "$lib/back.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { calm } from "$lib/motion";
 
   let {
     title,
@@ -50,7 +52,7 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" transition:fade={{ duration: 140 }} onclick={onClose}></div>
-<div class="sheet" role="dialog" aria-label={title} transition:fly={{ y: 40, duration: 200 }}>
+<div class="sheet" role="dialog" aria-modal="true" aria-label={title} use:focusTrap transition:fly={{ y: 40, duration: calm(200) }}>
   <div class="grip"></div>
   <strong class="name">{title}</strong>
   {#if custom}
@@ -87,6 +89,7 @@
     flex-direction: column;
     width: min(520px, 100%);
     padding: 8px 12px calc(16px + var(--safe-bottom));
+    border-top: 1px solid var(--border);
     border-radius: 22px 22px 0 0;
     background: var(--surface);
     box-shadow: 0 -12px 40px rgb(0 0 0 / 0.4);

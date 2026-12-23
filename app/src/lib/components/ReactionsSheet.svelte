@@ -9,6 +9,10 @@
   import { members } from "$lib/stores/members.svelte";
   import Avatar from "./Avatar.svelte";
   import { portal } from "$lib/portal";
+  import { focusTrap } from "$lib/focusTrap";
+  import { pullToClose } from "$lib/pullToClose";
+  import { nameInChat } from "$lib/nickname";
+  import { chat } from "$lib/stores/chat.svelte";
 
   let {
     roomId,
@@ -19,19 +23,24 @@
 
   let tab = $state<string | null>(untrack(() => initial));
   $effect(() => onBack(onClose));
-  $effect(() => void members.load(roomId, true));
+  /** In a thread, `roomId` is its first message: names come from the chat. */
+  const chatId = $derived(chat.roomId ?? roomId);
+  $effect(() => void members.load(chatId, true));
 
   const total = $derived(reactions.reduce((n, r) => n + r.count, 0));
   const rows = $derived(
     reactions
       .filter((r) => tab === null || r.key === tab)
-      .flatMap((r) => (r.senders ?? []).map((userId) => ({ key: r.key, userId, ...members.get(roomId, userId) }))),
+      .flatMap((r) => (r.senders ?? []).map((userId) => {
+        const m = members.get(chatId, userId);
+        return { key: r.key, userId, ...m, name: nameInChat(userId, m.name) };
+      })),
   );
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" use:portal transition:fade={{ duration: 140 }} onclick={onClose}></div>
-<div class="sheet" use:portal role="dialog" aria-label={tr("Reactions")} transition:fly={{ y: 40, duration: 200 }}>
+<div class="sheet" use:portal use:focusTrap use:pullToClose={{ onClose }} role="dialog" aria-label={tr("Reactions")} transition:fly={{ y: 40, duration: 200 }}>
   <div class="grip"></div>
   <div class="tabs" role="tablist">
     <button role="tab" aria-selected={tab === null} class:on={tab === null} onclick={() => (tab = null)}>{tr("All")} {total}</button>
@@ -65,18 +74,24 @@
     display: flex;
     flex-direction: column;
     width: min(480px, 100%);
-    max-height: 70vh;
+    max-height: min(70vh, calc(var(--app-height, 100dvh) - 16px));
     padding: 8px 12px calc(14px + var(--safe-bottom));
+    border-top: 1px solid var(--border);
     border-radius: 22px 22px 0 0;
     background: var(--surface);
     box-shadow: 0 -12px 40px rgb(0 0 0 / 0.4);
-    translate: -50% 0;
+    translate: -50% var(--drag, 0px);
+    transition: translate 0.18s var(--ease);
+  }
+  .sheet:global(.dragging) {
+    transition: none;
   }
   /* A computer: a card in the middle rather than a sheet from the bottom. */
   @media (pointer: fine) and (min-width: 700px) {
     .sheet {
       top: 50%;
       bottom: auto;
+      border: 1px solid var(--border);
       border-radius: 18px;
       translate: -50% -50%;
     }

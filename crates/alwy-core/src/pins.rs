@@ -26,6 +26,9 @@ const PINNED_EVENTS: &str = "m.room.pinned_events";
 pub struct PinnedMessage {
     pub event_id: String,
     pub sender_name: String,
+    /// Who wrote it (user ID) and when (ms).
+    pub sender: String,
+    pub timestamp: u64,
     /// One-line preview ("📷 Photo", the text…).
     pub preview: String,
 }
@@ -118,6 +121,11 @@ async fn pinned_message(room: &Room, id: &OwnedEventId) -> Option<PinnedMessage>
     let AnySyncTimelineEvent::MessageLike(message) = &event else {
         return None;
     };
+    let timestamp: u64 = message.origin_server_ts().0.into();
+    // Its time is up: hidden in the chat, so here too.
+    if crate::disappearing::gone(room.room_id().as_str(), timestamp) {
+        return None;
+    }
     let preview = match message {
         AnySyncMessageLikeEvent::RoomEncrypted(_) => "🔒 Encrypted message".to_owned(),
         other => crate::rooms::preview(&other.original_content()?)?,
@@ -130,6 +138,8 @@ async fn pinned_message(room: &Room, id: &OwnedEventId) -> Option<PinnedMessage>
     Some(PinnedMessage {
         event_id: id.to_string(),
         sender_name,
+        sender: sender.to_string(),
+        timestamp,
         preview,
     })
 }

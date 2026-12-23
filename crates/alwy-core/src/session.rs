@@ -192,6 +192,11 @@ pub(crate) struct Active {
     pub tasks: Vec<crate::rt::AbortHandle>,
     /// The connection status feed to the UI; a new subscriber replaces it.
     pub connection_task: Option<crate::rt::AbortHandle>,
+    /// Web: what the browser says about the network, and the task pausing the sync by it.
+    pub browser: Arc<crate::browser_offline::BrowserNetwork>,
+    pub browser_task: Option<crate::rt::AbortHandle>,
+    /// Every chat's disappearing timers, for the UI.
+    pub timers_task: Option<crate::rt::AbortHandle>,
     /// Tasks that live as long as the session (not tied to a UI subscription).
     pub background: Vec<crate::rt::AbortHandle>,
     pub chat: Option<crate::timeline::OpenChat>,
@@ -207,6 +212,10 @@ pub(crate) struct Active {
         matrix_sdk::ruma::OwnedRoomId,
         Arc<matrix_sdk_ui::timeline::Timeline>,
     )>,
+    /// The chats of the threads opened in this run, by first message: a message can be sent to
+    /// a thread left meanwhile.
+    pub threads:
+        std::collections::HashMap<matrix_sdk::ruma::OwnedEventId, matrix_sdk::ruma::OwnedRoomId>,
     pub verifications: Arc<crate::encryption::Verifications>,
     pub encryption_task: Option<crate::rt::AbortHandle>,
     /// Cleared when this session is torn down, so late token refreshes can't rewrite
@@ -231,6 +240,8 @@ impl Active {
             .iter()
             .chain(&self.background)
             .chain(&self.connection_task)
+            .chain(&self.browser_task)
+            .chain(&self.timers_task)
             .chain(&self.encryption_task)
             .chain(&self.search_task)
             .chain(&self.spaces_task)
@@ -610,6 +621,12 @@ impl Core {
         // In a browser: IndexedDB databases named after the store "folder".
         #[cfg(target_family = "wasm")]
         let builder = builder.indexeddb_store(store_dir, Some(passphrase));
+        // One process per account: a single app instance (one tab on the web), and Android's
+        // pushes use the running core. The SDK's default is ready for several, by renewing a lock
+        // in the database 20 times a second for as long as the app runs.
+        let builder = builder.cross_process_store_config(
+            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+        );
         Ok(builder
             .handle_refresh_tokens()
             // Same as Element X: fetch missing room keys from the key backup when a message
@@ -656,16 +673,19 @@ impl Core {
         let ended = self.on_session_ended.clone();
         let checked = client.clone();
         let watcher = crate::rt::spawn(async move {
-            while let Ok(change) = changes.recv().await {
-                let SessionChange::UnknownToken(info) = change else {
-                    continue;
-                };
-                // The SDK also sends this for refresh failures that aren't a sign-out ("this
-                // isn't necessarily correct", matrix-sdk client/futures.rs). Ask the server.
-                warn!(
-                    soft_logout = info.soft_logout,
-                    "server may have ended the session, checking"
-                );
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match changes.recv().await {
+                    // The SDK also sends this for refresh failures that aren't a sign-out ("this
+                    // isn't necessarily correct", matrix-sdk client/futures.rs). Ask the server.
+                    Ok(SessionChange::UnknownToken(_)) => {}
+                    Ok(_) => continue,
+                    // The SDK's channel holds one signal, and a dead session makes every request
+                    // of the start fail in the same instant: missing some says as much.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+                warn!("server may have ended the session, checking");
                 crate::rt::sleep(Duration::from_secs(2)).await;
                 match checked.whoami().await {
                     Ok(_) => warn!("session is fine, ignoring the signal"),
@@ -702,6 +722,7 @@ impl Core {
             &client,
             self.data_dir.join(&store_dir).join("disappearing.json"),
         );
+        let timers = crate::rt::spawn(crate::disappearing::learn(client.clone())).abort_handle();
 
         // The event cache feeds timelines and chat-list previews; it must run before sync starts.
         client
@@ -723,7 +744,10 @@ impl Core {
             sync,
             tasks: Vec::new(),
             connection_task: None,
-            background: [watcher, disappearing, outbox]
+            browser: Arc::default(),
+            browser_task: None,
+            timers_task: None,
+            background: [watcher, disappearing, outbox, timers]
                 .into_iter()
                 .chain(search_keys)
                 .collect(),
@@ -731,6 +755,7 @@ impl Core {
             opening: 0,
             recent_chats: Vec::new(),
             warm_chats: Vec::new(),
+            threads: Default::default(),
             verifications,
             encryption_task: None,
             may_persist,
@@ -753,37 +778,47 @@ impl Core {
         use matrix_sdk_ui::{
             room_list_service::State as ListState, sync_service::State as SyncState,
         };
-        let sync = self.with_active(|a| a.sync.clone())?;
+        let (sync, browser) = self.with_active(|a| (a.sync.clone(), a.browser.clone()))?;
         let client = self.client()?;
         let mut sync_state = sync.state();
         let mut list_state = sync.room_list_service().state();
         let task = crate::rt::spawn(async move {
             let mut last = "";
             loop {
+                // The room list syncing is the proof we're connected: after a network outage
+                // the sync service's own state could stay "offline" while syncs were already
+                // going through again (2026-12-21: bar stuck on "Waiting for network").
                 let status = match (sync_state.get(), list_state.get()) {
-                    (SyncState::Offline, _) => "offline",
+                    // Web, paused on purpose: what the sync says of itself means nothing then.
+                    _ if browser.paused() => "offline",
                     (SyncState::Error(_), _) => "error",
-                    (SyncState::Running, ListState::Running) => "online",
+                    (_, ListState::Running) => "online",
+                    (SyncState::Offline, _) => "offline",
                     _ => "connecting",
                 };
                 if status != last {
+                    // Tell the UI first: nothing below may hold the bar on a stale status.
+                    crate::offline::set_online(status != "offline");
+                    sink(status);
                     // Back online: a send that failed on the network paused its chat's queue;
                     // resume them all (failed messages go out by themselves).
                     if status == "online" && !last.is_empty() {
-                        client.send_queue().set_enabled(true).await;
+                        let client = client.clone();
+                        crate::rt::spawn(async move {
+                            client.send_queue().set_enabled(true).await;
+                        });
                     }
-                    // Changes made offline (settings, drafts…) go out too.
-                    crate::offline::set_online(status != "offline");
-                    sink(status);
                     last = status;
                 }
                 if status == "error" {
                     crate::rt::sleep(Duration::from_secs(3)).await;
                     sync.start().await;
                 }
+                // Look again now and then too, in case a change slipped between two waits.
                 tokio::select! {
                     _ = sync_state.next() => {}
                     _ = list_state.next() => {}
+                    _ = crate::rt::sleep(Duration::from_secs(10)) => {}
                 }
             }
         });
@@ -796,7 +831,12 @@ impl Core {
 
     /// The app is back in front: make sure the sync runs (no-op when it does).
     pub async fn resume_sync(&self) -> Result<()> {
-        let sync = self.with_active(|a| a.sync.clone())?;
+        let (sync, browser) = self.with_active(|a| (a.sync.clone(), a.browser.clone()))?;
+        // Web, paused because the browser is offline: ask the server again now instead.
+        if browser.paused() {
+            browser.look_again();
+            return Ok(());
+        }
         sync.start().await;
         self.client()?.send_queue().set_enabled(true).await;
         crate::offline::kick();

@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { inBody } from "$lib/layout";
   import { tr, trn } from "$lib/i18n/index.svelte";
   import { asList, stored } from "$lib/stored";
   import { onDestroy, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
-  import { fade, fly } from "svelte/transition";
+  import { fly } from "svelte/transition";
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Settings from "@lucide/svelte/icons/settings";
@@ -15,7 +14,14 @@
   import { laterTime } from "$lib/format";
   import Plus from "@lucide/svelte/icons/plus";
   import Users from "@lucide/svelte/icons/users";
+  import MessageSquarePlus from "@lucide/svelte/icons/message-square-plus";
+  import UserPlus from "@lucide/svelte/icons/user-plus";
+  import Volume2 from "@lucide/svelte/icons/volume-2";
   import { onBack } from "$lib/back.svelte";
+  import { calm } from "$lib/motion";
+  import { friendlyError } from "$lib/errors";
+  import { contextMenu } from "$lib/stores/menu.svelte";
+  import { connection } from "$lib/stores/connection.svelte";
   import {
     canAddToSpace,
     closeSpace,
@@ -23,12 +29,14 @@
     joinRoom,
     openSpace,
     createRoom,
+    roomDetails,
     spaceCategories,
+    type RoomDetails,
     type RoomSummary,
     type SpaceCategory,
     type SpaceChild,
   } from "$lib/backend";
-  import CategoryPage from "./CategoryPage.svelte";
+  import { lazy } from "$lib/lazy.svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import Folder from "@lucide/svelte/icons/folder";
   import Globe from "@lucide/svelte/icons/globe";
@@ -50,8 +58,8 @@
   import ChatRow from "./ChatRow.svelte";
   import Page from "./Page.svelte";
   import VoiceChannel from "./VoiceChannel.svelte";
-  import SpaceSettingsPage from "./SpaceSettingsPage.svelte";
   import CreateRoomPage from "./CreateRoomPage.svelte";
+  import MembersPage from "./MembersPage.svelte";
   import { nav } from "$lib/stores/nav.svelte";
   import { peek, remember } from "$lib/cache";
   import { sectionOrder } from "$lib/spaceSections";
@@ -77,43 +85,46 @@
   } = $props();
   /** "Mute for…" open for this space. */
   let mutingSpace = $state<Ref | null>(null);
-  /** Long-press / right-click menu on a space (in the list, or its name when open). */
-  let spaceMenu = $state<(Ref & { x: number; y: number }) | null>(null);
-  function openSpaceMenu(event: MouseEvent, space: Ref) {
-    event.preventDefault();
-    const at = inBody(event);
-    spaceMenu = { ...space, x: Math.min(at.x, at.width - 240), y: Math.min(at.y, at.height - 140) };
-  }
-  $effect(() => {
-    if (spaceMenu) return onBack(() => (spaceMenu = null));
-  });
-  /** A menu item: the space is read before the menu closes (the menu's `{@const menu}` follows
-   * `spaceMenu`, so reading it after closing gave null: its buttons did nothing). */
-  function closeMenuThen(act: (space: Ref) => void) {
-    const menu = spaceMenu;
-    spaceMenu = null;
-    if (menu) act({ id: menu.id, name: menu.name, avatar: menu.avatar });
+  /** Long-press / right-click on a space (in the list, or its name when open). */
+  function openSpaceMenu(event: MouseEvent, { id, name, avatar }: Ref) {
+    const space = { id, name, avatar };
+    const muted = mutes.space(id);
+    const inList = path.length === 0;
+    contextMenu.show(
+      event,
+      [
+        muted
+          ? {
+              label: muted.until ? tr("Unmute space (muted until {time})", { time: laterTime(muted.until) }) : tr("Unmute space"),
+              icon: Bell,
+              run: () => mutes.unmuteSpace(id),
+            }
+          : { label: tr("Mute space…"), icon: BellOff, run: () => void (mutingSpace = space) },
+        { label: tr("Space settings"), icon: Settings, run: () => void (settingsFor = space) },
+        inList && { label: tr("Move to a group…"), icon: FolderInput, run: () => void (moving = space) },
+        inList && { label: tr("Reorder spaces"), icon: ArrowUpDown, run: () => void (ordering = { groupId: spaces.groupOf(id)?.id ?? null }) },
+      ],
+      name,
+    );
   }
 
   // ── Groups of spaces (Discord's server folders) and the Spaces tab's order, synced between
   // our devices (stores/spaces.svelte.ts). Folded groups are remembered per device. ──
-  let groupMenu = $state<{ group: SpaceGroup; x: number; y: number } | null>(null);
   function openGroupMenu(event: MouseEvent, group: SpaceGroup) {
-    event.preventDefault();
-    const at = inBody(event);
-    groupMenu = { group, x: Math.min(at.x, at.width - 240), y: Math.min(at.y, at.height - 180) };
-  }
-  $effect(() => {
-    if (groupMenu) return onBack(() => (groupMenu = null));
-  });
-  function closeGroupMenuThen(act: (group: SpaceGroup) => void) {
-    const menu = groupMenu;
-    groupMenu = null;
-    if (menu) act(menu.group);
+    contextMenu.show(
+      event,
+      [
+        { label: tr("Rename group"), icon: Pencil, run: () => void (naming = { groupId: group.id, spaceId: null, name: group.name }) },
+        { label: tr("Reorder its spaces"), icon: ArrowUpDown, run: () => void (ordering = { groupId: group.id }) },
+        { label: tr("Reorder spaces"), icon: ArrowUpDown, run: () => void (ordering = { groupId: null }) },
+        { label: tr("Ungroup"), icon: Ungroup, run: () => spaces.deleteGroup(group.id) },
+      ],
+      group.name,
+    );
   }
   /** "Move to a group…" open for this space. */
   let moving = $state<Ref | null>(null);
-  /** A choice on that page: the space is read before the page closes (see closeMenuThen). */
+  /** A choice on that page: the space is read before the page closes (reading it after gave null). */
   function closeMovingThen(act: (space: Ref) => void) {
     const space = moving;
     moving = null;
@@ -139,9 +150,10 @@
     naming = null;
     const name = form.name.trim();
     const done = form.groupId ? spaces.renameGroup(form.groupId, name) : form.spaceId ? spaces.moveSpace(form.spaceId, null, name) : null;
-    void done?.catch((e) => (error = String(e)));
+    void done?.catch(fail);
   }
-  const fail = (e: unknown) => (error = String(e));
+  /** At the bottom of the screen: seen from the list of spaces and however far it's scrolled. */
+  const fail = (e: unknown) => contextMenu.flash(friendlyError(e));
 
   type Ref = { id: string; name: string; avatar: string | null };
   /** Spaces opened, outermost first (sub-spaces push onto it). */
@@ -205,18 +217,24 @@
   let joining = $state<string | null>(null);
   let error = $state<string | null>(null);
 
-  // Android back: settings page, then up one space.
+  // Android back: settings page, then up one space. (Escape on a computer doesn't leave the
+  // space: like the open chat, it's a place, not something opened over another.)
+  const inSpace = $derived(path.length > 0);
   $effect(() => {
-    if (path.length) return onBack(() => (path = path.slice(0, -1)));
+    if (inSpace) return onBack(() => (path = path.slice(0, -1)), { escape: false });
   });
+  const settingsOpen = $derived(!!settingsFor);
   $effect(() => {
-    if (settingsFor) return onBack(() => (settingsFor = null));
+    if (settingsOpen) return onBack(() => (settingsFor = null));
   });
 
   /** Effects keyed on the space, not on its (live) name. */
   const currentId = $derived(opened?.id ?? null);
+  /** Bumped by "Try again". */
+  let reload = $state(0);
   $effect(() => {
     const id = currentId;
+    void reload;
     // What the space held last time shows at once; the server's answer replaces it.
     const known = id ? peek<SpaceChild[]>(`space:${id}`, true) : undefined;
     children = known ?? [];
@@ -236,7 +254,12 @@
         children = list;
         loading = false;
       }
-    }).catch((e) => ((error = String(e)), (loading = false)));
+    }, (e) => {
+      // No answer from the server: what's known stays, and it's tried again by itself.
+      if (currentId !== id) return;
+      error = e && !known ? friendlyError(e) : null;
+      if (error) loading = false;
+    }).catch((e) => currentId === id && ((error = friendlyError(e)), (loading = false)));
   });
   onDestroy(() => void closeSpace().catch(() => {}));
 
@@ -251,7 +274,7 @@
   /** While the space's contents load: the chats in it we already joined (known from the
    * Spaces list, no server needed), so they're there at once. */
   const knownJoined = $derived(
-    loading && !children.length
+    (loading || error) && !children.length
       ? (spaces.list.find((s) => s.id === currentId)?.rooms ?? []).flatMap((id) => roomsById.get(id) ?? [])
       : [],
   );
@@ -277,7 +300,12 @@
   const subSpaces = $derived(children.filter((c) => c.is_space));
   /** Which kind comes first in the space's order decides which section comes first. */
   const sections = $derived(sectionOrder(children));
-  const joinable = $derived(children.filter((c) => !c.is_space && !c.is_voice && !c.joined && !roomsById.has(c.id)));
+  /** Suggested ones first, else in the space's order. */
+  const joinable = $derived(
+    children
+      .filter((c) => !c.is_space && !c.is_voice && !c.joined && !roomsById.has(c.id))
+      .sort((a, b) => Number(b.suggested) - Number(a.suggested)),
+  );
 
   /** Wait for a just-joined (or created) room to reach the chat list. */
   function arrival(id: string, ms = 15_000): Promise<RoomSummary> {
@@ -286,7 +314,7 @@
       const look = () => {
         const room = chatList.rooms.find((r) => r.id === id);
         if (room) resolve(room);
-        else if (Date.now() - started > ms) reject(new Error("the channel didn't show up in time"));
+        else if (Date.now() - started > ms) reject(new Error(tr("You're in, but the channel is slow to show up. Try again in a moment.")));
         else setTimeout(look, 250);
       };
       look();
@@ -324,8 +352,9 @@
   /** A sub-space's section: its data once loaded (the name meanwhile). */
   const categoryOf = (sub: SpaceChild): SpaceCategory => categories.find((c) => c.id === sub.id) ?? { id: sub.id, name: sub.name, joined: sub.joined, children: [] };
   let editingCategory = $state<SpaceCategory | null>(null);
+  const categoryOpen = $derived(!!editingCategory);
   $effect(() => {
-    if (editingCategory) return onBack(() => (editingCategory = null));
+    if (categoryOpen) return onBack(() => (editingCategory = null));
   });
   /** The space's own chats, which can move into a category. */
   const looseChats = $derived(children.filter((c) => !c.is_space));
@@ -346,7 +375,7 @@
       newCategory = null;
       loadCategories(1500);
     } catch (e) {
-      form.error = String(e);
+      form.error = friendlyError(e);
     } finally {
       form.busy = false;
     }
@@ -409,15 +438,26 @@
     }
   });
 
+  // ── A space with nothing in it yet: what to do first ──
+  let newChatHere = $state(false);
+  let inviteTo = $state<RoomDetails | null>(null);
+  $effect(() => {
+    if (newChatHere) return onBack(() => (newChatHere = false));
+  });
+  const invitePeople = () =>
+    roomDetails(currentId!)
+      .then((d) => (inviteTo = d))
+      .catch(fail);
+
   async function enterVoice(child: SpaceChild, room: RoomSummary | null) {
-    error = null;
-    if (room) return void call.join(room, false, false, true);
+    if (room) return void call.start(room, false, false, true);
+    if (!(await call.mayLeaveFor({ id: child.id, name: child.name, is_dm: false, is_voice: true, in_call: [] }))) return;
     joining = child.id;
     try {
       await joinRoom(child.id, child.via);
       await call.join(await arrival(child.id), false, false, true);
     } catch (e) {
-      error = tr("Couldn't join: {e}", { e: e });
+      contextMenu.flash(tr("Couldn't join: {e}", { e: friendlyError(e) }));
     } finally {
       joining = null;
     }
@@ -438,7 +478,7 @@
       await arrival(id).catch(() => {});
       newChannel = null;
     } catch (e) {
-      form.error = String(e);
+      form.error = friendlyError(e);
     } finally {
       form.busy = false;
     }
@@ -446,11 +486,10 @@
 
   async function join(child: SpaceChild) {
     joining = child.id;
-    error = null;
     try {
       await joinRoom(child.id, child.via);
     } catch (e) {
-      error = tr("Couldn't join: {e}", { e: e });
+      contextMenu.flash(tr("Couldn't join: {e}", { e: friendlyError(e) }));
     } finally {
       joining = null;
     }
@@ -514,7 +553,7 @@
     {/each}
   </div>
 {:else}
-  <div class="space-view" in:fly={{ x: 24, duration: 180 }}>
+  <div class="space-view" in:fly={{ x: 24, duration: calm(180) }}>
     {#if banner}<img class="space-banner" src={mediaUrl(banner, 400)} alt="" />{/if}
     <header>
       <button class="icon" onclick={() => (path = path.slice(0, -1))} aria-label={tr("Back")}><ChevronLeft size={22} /></button>
@@ -525,7 +564,9 @@
       </strong>
       <button class="icon" onclick={() => (settingsFor = current)} aria-label={tr("Space settings")}><Settings size={20} /></button>
     </header>
-    {#if error}<p class="state error">{error}</p>{/if}
+    {#if error}
+      <p class="state error small">{error}<br /><button class="retry" onclick={() => reload++}>{tr("Try again")}</button></p>
+    {/if}
     <!-- New voice channels: in the space's settings. -->
     {#snippet chatsSection()}
     {#if joinedChats.length}<h4>{tr("Chats")}</h4>{/if}
@@ -611,16 +652,27 @@
         </div>
       {/each}
     {/if}
-    {#if loading && !children.length}
+    {#if (loading || error) && !children.length}
       {#each knownJoined as room (room.id)}
         <ChatRow {room} selected={room.id === selectedId} onclick={() => onSelect(room.id)} oncontextmenu={onRowMenu && ((e) => onRowMenu(e, room))} />
       {/each}
-      <p class="loading-line" role="status"><LoaderCircle size={15} />{knownJoined.length ? tr("Loading the rest of the space…") : tr("Loading the space…")}</p>
-      {#if !knownJoined.length}
+      {#if loading && (connection.shown === "offline" || connection.shown === "error")}
+        <p class="state">{tr("The rest of the space loads once your server can be reached again.")}</p>
+      {:else if loading}
+        <p class="loading-line" role="status"><LoaderCircle size={15} />{knownJoined.length ? tr("Loading the rest of the space…") : tr("Loading the space…")}</p>
+      {/if}
+      {#if loading && !knownJoined.length && !connection.shown}
         {#each Array(4) as _, i (i)}<div class="skeleton"></div>{/each}
       {/if}
     {:else if !joinedChats.length && !voiceChannels.length && !subSpaces.length && !joinable.length && !error}
       <p class="state">{tr("This space has no chats yet.")}</p>
+      {#if canAdd}
+        <div class="first-steps">
+          <button class="choice" onclick={() => (newChatHere = true)}><MessageSquarePlus size={18} /><span>{tr("New chat in this space")}</span></button>
+          <button class="choice" onclick={() => (newChannel = { name: "", busy: false, error: null })}><Volume2 size={18} /><span>{tr("New voice channel")}</span></button>
+          <button class="choice" onclick={invitePeople}><UserPlus size={18} /><span>{tr("Invite people")}</span></button>
+        </div>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -630,15 +682,15 @@
   <Page title={tr("New category")} onClose={() => (newCategory = null)}>
     <form class="new-channel" onsubmit={(e) => (e.preventDefault(), createCategory())}>
       <!-- svelte-ignore a11y_autofocus -->
-      <input placeholder={tr("Category name")} maxlength="60" bind:value={form.name} autofocus />
-      <p class="hint">{tr("A section of {value}, with its own chats and voice channels. Element and Cinny show it as a sub-space.", { value: current?.name ?? "the space" })}</p>
+      <input placeholder={tr("Category name")} aria-label={tr("Category name")} maxlength="60" bind:value={form.name} autofocus />
+      <p class="hint">{tr("A section of {value}, with its own chats and voice channels.", { value: current?.name ?? "" })}</p>
       {#if form.error}<p class="hint error">{form.error}</p>{/if}
       <button class="create" disabled={!form.name.trim() || form.busy}>{form.busy ? tr("Creating…") : tr("Create")}</button>
     </form>
   </Page>
 {/if}
-{#if editingCategory && current}
-  <CategoryPage spaceId={current.id} category={categories.find((c) => c.id === editingCategory?.id) ?? editingCategory} loose={looseChats} onChanged={() => loadCategories(1500)} onClose={() => (editingCategory = null)} />
+{#if editingCategory && current && lazy.CategoryPage.C}
+  <lazy.CategoryPage.C spaceId={current.id} category={categories.find((c) => c.id === editingCategory?.id) ?? editingCategory} loose={looseChats} onChanged={() => loadCategories(1500)} onClose={() => (editingCategory = null)} />
 {/if}
 
 {#if newChannel}
@@ -646,45 +698,14 @@
   <Page title={tr("New voice channel")} onClose={() => (newChannel = null)}>
     <form class="new-channel" onsubmit={(e) => (e.preventDefault(), createChannel())}>
       <!-- svelte-ignore a11y_autofocus -->
-      <input placeholder={tr("Channel name")} maxlength="60" bind:value={form.name} autofocus />
-      <p class="hint">{tr("Everyone in {value} can join. Tapping the channel joins the call; it also has a text chat. Voice channels aren't end-to-end encrypted, so people using Element can join too.", { value: current?.name ?? "the space" })}</p>
+      <input placeholder={tr("Channel name")} aria-label={tr("Channel name")} maxlength="60" bind:value={form.name} autofocus />
+      <p class="hint">{tr("Everyone in {value} can join. Tapping the channel joins the call; it also has a text chat. Voice channels aren't end-to-end encrypted, so people using Element can join too.", { value: current?.name ?? "" })}</p>
       {#if form.error}<p class="hint error">{form.error}</p>{/if}
       <button class="create" disabled={!form.name.trim() || form.busy}>{form.busy ? tr("Creating…") : tr("Create")}</button>
     </form>
   </Page>
 {/if}
 
-{#if spaceMenu}
-  {@const menu = spaceMenu}
-  {@const muted = mutes.space(menu.id)}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="menu-catcher" onclick={() => (spaceMenu = null)} oncontextmenu={(e) => (e.preventDefault(), (spaceMenu = null))}></div>
-  <div class="row-menu" style:left="{menu.x}px" style:top="{menu.y}px" transition:fade={{ duration: 100 }}>
-    {#if muted}
-      <button onclick={() => closeMenuThen((space) => void mutes.unmuteSpace(space.id).catch((e) => (error = String(e))))}>
-        <Bell size={16} />{muted.until ? tr("Unmute space (muted until {time})", { time: laterTime(muted.until) }) : tr("Unmute space")}
-      </button>
-    {:else}
-      <button onclick={() => closeMenuThen((space) => (mutingSpace = space))}><BellOff size={16} />{tr("Mute space…")}</button>
-    {/if}
-    <button onclick={() => closeMenuThen((space) => (settingsFor = space))}><Settings size={16} />{tr("Space settings")}</button>
-    {#if path.length === 0}
-      <button onclick={() => closeMenuThen((space) => (moving = space))}><FolderInput size={16} />{tr("Move to a group…")}</button>
-      <button onclick={() => closeMenuThen((space) => (ordering = { groupId: spaces.groupOf(space.id)?.id ?? null }))}><ArrowUpDown size={16} />{tr("Reorder spaces")}</button>
-    {/if}
-  </div>
-{/if}
-{#if groupMenu}
-  {@const menu = groupMenu}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="menu-catcher" onclick={() => (groupMenu = null)} oncontextmenu={(e) => (e.preventDefault(), (groupMenu = null))}></div>
-  <div class="row-menu" style:left="{menu.x}px" style:top="{menu.y}px" transition:fade={{ duration: 100 }}>
-    <button onclick={() => closeGroupMenuThen((g) => (naming = { groupId: g.id, spaceId: null, name: g.name }))}><Pencil size={16} />{tr("Rename group")}</button>
-    <button onclick={() => closeGroupMenuThen((g) => (ordering = { groupId: g.id }))}><ArrowUpDown size={16} />{tr("Reorder its spaces")}</button>
-    <button onclick={() => closeGroupMenuThen(() => (ordering = { groupId: null }))}><ArrowUpDown size={16} />{tr("Reorder spaces")}</button>
-    <button onclick={() => closeGroupMenuThen((g) => void spaces.deleteGroup(g.id).catch(fail))}><Ungroup size={16} />{tr("Ungroup")}</button>
-  </div>
-{/if}
 {#if moving}
   {@const space = moving}
   {@const inGroup = spaces.groupOf(space.id)}
@@ -699,7 +720,7 @@
           <Folder size={18} /><span>{g.name}</span>{#if inGroup?.id === g.id}<Check size={16} />{/if}
         </button>
       {/each}
-      <button class="choice" onclick={() => closeMovingThen((sp) => (naming = { groupId: null, spaceId: sp.id, name: "" }))}><Plus size={18} /><span>{tr("New group…")}</span></button>
+      <button class="choice" onclick={() => closeMovingThen((sp) => (naming = { groupId: null, spaceId: sp.id, name: "" }))}><Plus size={18} /><span>{tr("New group of spaces…")}</span></button>
       {#if inGroup}
         <button class="choice" onclick={() => closeMovingThen((sp) => void spaces.moveSpace(sp.id, null).catch(fail))}><Ungroup size={18} /><span>{tr("Not in a group")}</span></button>
       {/if}
@@ -709,10 +730,10 @@
 {/if}
 {#if naming}
   {@const form = naming}
-  <Page title={form.groupId ? tr("Rename group") : tr("New group")} onClose={() => (naming = null)}>
+  <Page title={form.groupId ? tr("Rename group") : tr("New group of spaces")} onClose={() => (naming = null)}>
     <form class="new-channel" onsubmit={(e) => (e.preventDefault(), saveName())}>
       <!-- svelte-ignore a11y_autofocus -->
-      <input placeholder={tr("Group name")} maxlength="40" bind:value={form.name} autofocus />
+      <input placeholder={tr("Name of the group of spaces")} aria-label={tr("Name of the group of spaces")} maxlength="40" bind:value={form.name} autofocus />
       <button class="create" disabled={!form.name.trim()}>{form.groupId ? tr("Save") : tr("Create")}</button>
     </form>
   </Page>
@@ -728,19 +749,34 @@
   {@const space = mutingSpace}
   <MuteChooser
     title={tr("Mute the space {name}", { name: space.name })}
-    onPick={(until) => void mutes.muteSpace(space.id, until).catch((e) => (error = String(e)))}
+    onPick={(until) => void mutes.muteSpace(space.id, until).catch(fail)}
     onClose={() => (mutingSpace = null)}
   />
 {/if}
-{#if settingsFor}
+{#if settingsFor && lazy.SpaceSettingsPage.C}
   {@const space = settingsFor}
-  <SpaceSettingsPage
+  <lazy.SpaceSettingsPage.C
     spaceId={space.id}
     {children}
+    categories={space.id === currentId ? categories : (peek<SpaceCategory[]>(`categories:${space.id}`, true) ?? [])}
+    onOpenChat={(id) => ((settingsFor = null), onSelect(id))}
     onClose={() => (settingsFor = null)}
     onLeft={() => ((settingsFor = null), (path = path.slice(0, -1)))}
     onNewVoiceChannel={() => ((settingsFor = null), (newChannel = { name: "", busy: false, error: null }))}
   />
+{/if}
+
+{#if newChatHere && current}
+  <CreateRoomPage
+    kind="group"
+    parent={current.id}
+    parentName={current.name}
+    onClose={() => (newChatHere = false)}
+    onCreated={(id) => ((newChatHere = false), onSelect(id))}
+  />
+{/if}
+{#if inviteTo}
+  <MembersPage room={inviteTo} startInviting onClose={() => (inviteTo = null)} />
 {/if}
 
 {#if newSpace}
@@ -810,7 +846,7 @@
     min-width: 22px;
     padding: 2px 7px;
     border-radius: 999px;
-    background: var(--accent);
+    background: var(--accent-deep);
     color: white;
     font-size: 0.8rem;
     font-weight: 600;
@@ -907,37 +943,25 @@
     opacity: 0.6;
     cursor: default;
   }
-  .menu-catcher {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-  }
-  .row-menu {
-    position: fixed;
-    z-index: 41;
+  .group-spaces {
     display: flex;
     flex-direction: column;
-    min-width: 200px;
-    padding: 6px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--surface-2);
-    box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
   }
-  .row-menu button {
+  .first-steps {
     display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 10px;
-    border: none;
-    border-radius: 8px;
-    background: none;
-    color: var(--text);
-    text-align: left;
-    cursor: pointer;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 12px 16px;
   }
-  .row-menu button:hover {
-    background: var(--surface-hover);
+  .retry {
+    margin-top: 8px;
+    padding: 6px 14px;
+    border: none;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
   }
   h4 {
     margin: 16px 12px 6px;
@@ -1003,7 +1027,7 @@
     min-width: 18px;
     padding: 0 6px;
     border-radius: 9px;
-    background: var(--accent);
+    background: var(--accent-deep);
     color: #fff;
     font-size: 0.733rem;
     text-align: center;
@@ -1031,6 +1055,13 @@
     width: 30px;
     height: 30px;
     color: var(--muted);
+  }
+  @media (pointer: coarse) {
+    .icon.small,
+    .icon {
+      width: 40px;
+      height: 40px;
+    }
   }
   .new-channel {
     display: flex;

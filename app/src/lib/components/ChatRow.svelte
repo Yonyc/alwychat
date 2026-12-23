@@ -1,14 +1,18 @@
 <script lang="ts">
+  import { previewGone } from "$lib/stores/chatList.svelte";
   import { coreText } from "$lib/coreText";
   import { tr } from "$lib/i18n/index.svelte";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import Phone from "@lucide/svelte/icons/phone";
   import Pin from "@lucide/svelte/icons/pin";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Clock from "@lucide/svelte/icons/clock";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import MapPin from "@lucide/svelte/icons/map-pin";
   import { liveLocation } from "$lib/stores/liveLocation.svelte";
   import type { RoomSummary } from "$lib/backend";
   import { shortTime } from "$lib/format";
+  import { today } from "$lib/stores/today.svelte";
   import { drafts } from "$lib/stores/drafts.svelte";
   import { presence } from "$lib/stores/presence.svelte";
   import { profiles } from "$lib/stores/profiles.svelte";
@@ -19,11 +23,14 @@
   let {
     room,
     selected = false,
+    place = "",
     onclick,
     oncontextmenu,
   }: {
     room: RoomSummary;
     selected?: boolean;
+    /** The space it's in, where chats of several places are mixed (search). */
+    place?: string;
     onclick: () => void;
     oncontextmenu?: (event: MouseEvent) => void;
   } = $props();
@@ -37,7 +44,8 @@
   const preview = $derived.by(() => {
     const l = room.latest;
     if (!l) return room.is_invite ? tr("Invitation") : "";
-    const who = l.is_own ? tr("You: ") : l.sender_name ? `${l.sender_name}: ` : "";
+    if (previewGone(room)) return tr("Message disappeared");
+    const who = l.is_own ? tr("You: ") : l.sender_name ? `${tr("{name}:", { name: l.sender_name })} ` : "";
     return who + coreText(l.text);
   });
 </script>
@@ -50,7 +58,7 @@
   <div class="body">
     <div class="line">
       {#if room.is_voice}<span class="icon" title={tr("Voice channel")}><Volume2 size={14} /></span>{/if}
-      <span class="name">{room.name}</span>
+      <span class="name">{saved.title(room.id, room.name)}{#if place}<small class="place">{" · "}{place}</small>{/if}</span>
       {#if room.is_dm && profiles.get(room.dm_user)?.status?.emoji}
         <span class="status-emoji" title={profiles.statusLabel(room.dm_user)}>{profiles.get(room.dm_user)?.status?.emoji}</span>
       {/if}
@@ -58,10 +66,15 @@
       {#if liveLocation.sharing(room.id)}<span class="icon live" title={tr("You're sharing your live location here")}><MapPin size={13} /></span>{/if}
       {#if room.is_muted}<span class="icon" title={tr("Muted")}><BellOff size={13} /></span>{/if}
       {#if room.is_favourite}<span class="icon" title={tr("Pinned")}><Pin size={13} /></span>{/if}
-      <span class="time">{shortTime(room.latest?.timestamp)}</span>
+      <span class="time">{shortTime(room.latest?.timestamp, today.now)}</span>
     </div>
     <div class="line">
-      <span class="preview" class:sending={room.latest?.is_sending}
+      {#if draft}
+        <!-- The draft is what shows. -->
+      {:else if room.latest?.failed}<span class="icon failed"><CircleAlert size={13} /> {tr("Not sent")}</span>
+      {:else if room.latest?.is_sending}<span class="icon" title={tr("Sending…")}><Clock size={12} /></span>
+      {:else if room.has_unsent}<span class="icon" title={tr("Waiting to be sent")}><Clock size={12} /></span>{/if}
+      <span class="preview"
         >{#if draft}<span class="draft">{tr("Draft:")}</span> {draft.text.replace(/\s+/g, " ")}{:else}{preview}{/if}</span
       >
       {#if room.unread_mentions > 0}
@@ -104,6 +117,9 @@
   .row:hover {
     background: var(--surface-hover);
   }
+  .row:focus-visible {
+    outline-offset: -2px;
+  }
   .row:active {
     transform: scale(0.985);
   }
@@ -144,23 +160,25 @@
   .draft {
     color: var(--danger, #e5484d);
   }
-  .preview.sending {
-    opacity: 0.6;
-  }
   .unread .name,
   .unread .preview {
     font-weight: 650;
     color: var(--text);
   }
   .unread .time {
-    color: var(--accent-b);
+    color: var(--accent-b-text);
+  }
+  .place {
+    color: var(--muted);
+    font-size: 0.82rem;
+    font-weight: 400;
   }
   .badge {
     min-width: 20px;
     height: 20px;
     padding: 0 6px;
     border-radius: 10px;
-    background: var(--accent);
+    background: var(--accent-deep);
     color: white;
     font-size: 0.72rem;
     font-weight: 700;
@@ -180,6 +198,9 @@
     gap: 2px;
     color: var(--muted);
     font-size: 0.75rem;
+  }
+  .icon.failed {
+    color: var(--danger);
   }
   .muted .badge {
     background: var(--surface-hover);
@@ -202,13 +223,13 @@
     background: #31d158;
   }
   .icon.live {
-    color: #31d158;
+    color: var(--ok);
   }
   .in-call {
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    color: #31d158;
+    color: var(--online);
     font-size: 0.8rem;
     white-space: nowrap;
   }

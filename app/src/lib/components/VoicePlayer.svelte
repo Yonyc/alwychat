@@ -1,56 +1,67 @@
-<script module lang="ts">
-  /** Only one voice message plays at a time. */
-  let playing: HTMLAudioElement | null = null;
-</script>
-
 <script lang="ts">
   import { tr } from "$lib/i18n/index.svelte";
-  import { eventMediaUrl, playableUrl } from "$lib/media";
+  import { eventMediaUrl } from "$lib/media";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import Pause from "@lucide/svelte/icons/pause";
   import Play from "@lucide/svelte/icons/play";
   import RotateCw from "@lucide/svelte/icons/rotate-cw";
-  import { tick } from "svelte";
+  import { playback, type Track } from "$lib/playback.svelte";
+  import { onDestroy, untrack } from "svelte";
 
+  // The controls of one sound; the sound itself plays in `playback`, which outlives the bubble.
   let {
     media,
+    recording,
     durationMs,
     waveform,
     own,
     name = null,
+    who = "",
+    id = null,
+    place = null,
   }: {
-    media: string;
+    /** The message, to come back to where it was left. */
+    id?: string | null;
+    media?: string;
+    /** A recording not sent yet, instead of a message's `media`. */
+    recording?: Blob;
     durationMs: number | null;
     waveform: number[];
     own: boolean;
     /** Shown above the player: an audio file's name (voice messages have none). */
     name?: string | null;
+    /** Who's talking. */
+    who?: string;
+    /** The chat or thread it's in. */
+    place?: string | null;
   } = $props();
 
   const BARS = 28;
-  const SPEEDS = [1, 1.5, 2];
 
-  let audio: HTMLAudioElement;
-  let wave: HTMLDivElement;
-  let paused = $state(true);
-  let current = $state(0);
-  let duration = $state(0);
-  let speed = $state(1);
-  let failed = $state(false);
-  /** Asked to play, not playing yet (downloading, buffering). */
-  let busy = $state(false);
+  let wave = $state<HTMLDivElement>();
+  const key = $derived(id ?? media ?? "");
+  const track = $derived<Track>({ key, source: recording ?? eventMediaUrl(media!), durationMs, title: name ?? who, voice: !name, place });
+  /** This is the sound in the player (playing or paused). */
+  const active = $derived(playback.track?.key === key);
+  const paused = $derived(!active || playback.paused);
+  const busy = $derived(active && playback.busy);
+  const failed = $derived(active && playback.failed);
+  const speed = $derived(playback.speed(track));
+
   // Nothing is downloaded until the first tap, the same way on every system: a chat full of
   // voice messages used to fetch them all as soon as they were on screen.
-  let src = $state<string | undefined>();
-  /** Where to start (share of the length, 0–1), chosen on the waveform before the sound was
-   * loaded: a message without its duration only learns it from the file. */
-  let startAt = $state<number | null>(null);
-  /** A finger or the mouse is dragging along the waveform. */
-  let scrubbing = false;
+  /** Chosen on the waveform before the first play (share of the length, 0–1). */
+  let chosen = $state<number | null>(null);
+  const total = $derived(active ? playback.total : (durationMs ?? 0) / 1000);
+  const current = $derived(active ? playback.current : chosen !== null ? chosen * total : (playback.positions.get(key) ?? 0));
+  const progress = $derived(active ? playback.progress : (chosen ?? (total ? Math.min(1, current / total) : 0)));
 
-  // The duration sent with the message first: recorded files can carry a wrong one (WebKitGTK).
-  const total = $derived(durationMs ? durationMs / 1000 : duration);
-  const progress = $derived(startAt ?? (total ? Math.min(1, current / total) : 0));
+  let was = untrack(() => key);
+  $effect(() => {
+    if (key !== was) playback.renamed(was, key);
+    was = key;
+  });
+  onDestroy(() => playback.left(was));
 
   /** The sender's waveform squeezed to BARS bars (0–1); a gentle placeholder if there's none. */
   const bars = $derived.by(() => {
@@ -65,96 +76,54 @@
     return out.map((v) => Math.max(0.08, v / max));
   });
 
-  async function load() {
-    if (src) return true;
-    try {
-      src = await playableUrl(eventMediaUrl(media));
-      // The <audio> element has its address from here on.
-      await tick();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function fail() {
-    failed = true;
-    busy = false;
-    // The next tap starts over.
-    src = undefined;
-  }
-
-  async function toggle(event: MouseEvent) {
+  function toggle(event: MouseEvent) {
     event.stopPropagation();
-    if (busy) return;
-    if (!audio.paused) return audio.pause();
-    failed = false;
-    busy = true;
-    if (!(await load())) return fail();
-    if (playing && playing !== audio) playing.pause();
-    playing = audio;
-    audio.playbackRate = speed;
-    audio.play().catch((e) => {
-      // Paused by another message starting meanwhile: not a failure.
-      if (e?.name === "AbortError") busy = false;
-      else fail();
-    });
+    const from = active ? null : chosen;
+    chosen = null;
+    playback.toggle(track, from);
   }
 
   function cycleSpeed(event: MouseEvent) {
     event.stopPropagation();
-    speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length];
-    audio.playbackRate = speed;
-  }
-
-  /** The sound's length in seconds once loaded, even when the file doesn't state it (a
-   * streamed WebM/Ogg says Infinity): then as far as it can be sought. 0 = unknown yet. */
-  function length() {
-    if (total && Number.isFinite(total)) return total;
-    const s = audio?.seekable;
-    return s && s.length ? s.end(s.length - 1) : 0;
+    playback.nextSpeed(track);
   }
 
   function seekAt(event: PointerEvent) {
+    if (!wave) return;
     const rect = wave.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    const len = length();
-    if (src && audio.readyState > 0 && len) {
-      startAt = null;
-      current = ratio * len;
-      audio.currentTime = current;
-    } else startAt = ratio;
+    if (active) playback.seek(ratio);
+    else chosen = ratio;
   }
 
   // Tap or drag along the waveform to jump (before the first play too: it then starts there).
-  // The waveform keeps the whole gesture, so the message's swipe to reply, its time peek and
-  // its long-press menu don't take it.
+  // The message's swipe to reply, its time peek and its long-press menu stay out of it, but a
+  // finger that moves up or down scrolls the chat (`touch-action: pan-y`): a touch only jumps
+  // once it moves sideways, or lifts without having moved.
+  let scrub: { x: number; y: number; seeking: boolean } | null = null;
   function scrubStart(event: PointerEvent) {
     event.stopPropagation();
-    if (event.button > 0) return;
-    scrubbing = true;
-    wave.setPointerCapture(event.pointerId);
-    seekAt(event);
+    if (event.button > 0 || !event.isPrimary) return;
+    scrub = { x: event.clientX, y: event.clientY, seeking: event.pointerType !== "touch" };
+    wave?.setPointerCapture(event.pointerId);
+    if (scrub.seeking) seekAt(event);
   }
   function scrubMove(event: PointerEvent) {
     event.stopPropagation();
-    if (scrubbing) seekAt(event);
+    if (!scrub) return;
+    const dx = Math.abs(event.clientX - scrub.x);
+    if (dx > 6 && dx > Math.abs(event.clientY - scrub.y)) scrub.seeking = true;
+    if (scrub.seeking) seekAt(event);
   }
   function scrubEnd(event: PointerEvent) {
     event.stopPropagation();
-    scrubbing = false;
+    if (scrub && !scrub.seeking && Math.hypot(event.clientX - scrub.x, event.clientY - scrub.y) < 10) seekAt(event);
+    scrub = null;
   }
-
-  function loadedMetadata() {
-    if (Number.isFinite(audio.duration)) duration = audio.duration;
-    if (startAt !== null) {
-      const len = length();
-      if (len) {
-        current = startAt * len;
-        audio.currentTime = current;
-      }
-      startAt = null;
-    }
+  /** The chat took the finger to scroll. */
+  function scrubCancel(event: PointerEvent) {
+    event.stopPropagation();
+    scrub = null;
   }
 
   const clock = (s: number) => {
@@ -176,35 +145,27 @@
     {:else if paused}<Play size={16} fill="currentColor" />
     {:else}<Pause size={16} fill="currentColor" />{/if}
   </button>
-  <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-  <div
-    class="wave"
-    bind:this={wave}
-    onpointerdown={scrubStart}
-    onpointermove={scrubMove}
-    onpointerup={scrubEnd}
-    onpointercancel={scrubEnd}
-    onclick={(e) => e.stopPropagation()}
-    style:--progress={progress}
-  >
-    {#each bars as b, i (i)}
-      <span class:done={i / BARS < progress} style:height="{Math.round(b * 100)}%"></span>
-    {/each}
-  </div>
-  <span class="time">{clock(paused && current === 0 ? total : current)}</span>
-  <button class="speed" onclick={cycleSpeed} aria-label={tr("Playback speed")}>{speed}×</button>
-  <audio
-    bind:this={audio}
-    {src}
-    preload="auto"
-    onplaying={() => ((paused = false), (busy = false))}
-    onpause={() => ((paused = true), (busy = false))}
-    onended={() => ((paused = true), (current = 0))}
-    ontimeupdate={() => (current = audio.currentTime)}
-    onloadedmetadata={loadedMetadata}
-    ondurationchange={() => Number.isFinite(audio.duration) && (duration = audio.duration)}
-    onerror={() => src && fail()}
-  ></audio>
+  {#if failed}
+    <button class="failed" onclick={toggle}>{tr("Couldn't load · Tap to retry")}</button>
+  {:else}
+    <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+    <div
+      class="wave"
+      bind:this={wave}
+      onpointerdown={scrubStart}
+      onpointermove={scrubMove}
+      onpointerup={scrubEnd}
+      onpointercancel={scrubCancel}
+      onclick={(e) => e.stopPropagation()}
+      style:--progress={progress}
+    >
+      {#each bars as b, i (i)}
+        <span class:done={i / BARS < progress} style:height="{Math.round(b * 100)}%"></span>
+      {/each}
+    </div>
+    <span class="time">{clock(paused && current === 0 ? total : current)}</span>
+    <button class="speed" onclick={cycleSpeed} aria-label={tr("Playback speed")} title={tr("Playback speed")}>{speed}×</button>
+  {/if}
 </div>
 
 <style>
@@ -267,7 +228,7 @@
     height: 30px;
     overflow: hidden;
     cursor: pointer;
-    touch-action: none;
+    touch-action: pan-y;
   }
   .wave span {
     flex: 1 1 0;
@@ -288,7 +249,21 @@
     font-variant-numeric: tabular-nums;
     opacity: 0.85;
   }
+  .failed {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: 0.8rem;
+    line-height: 1.25;
+    text-align: left;
+    cursor: pointer;
+  }
   .speed {
+    position: relative;
     flex: none;
     padding: 2px 7px;
     border: none;
@@ -298,5 +273,11 @@
     font-size: 0.75rem;
     font-weight: 600;
     cursor: pointer;
+  }
+  /* A finger-sized target; on the left only up to the time beside it, never the waveform. */
+  .speed::after {
+    content: "";
+    position: absolute;
+    inset: -11px -8px -11px -8px;
   }
 </style>

@@ -23,7 +23,29 @@ const MAX_BYTES: usize = 400_000;
 /// Written by the panic hook (and by the Android side for Java crashes).
 const CRASH_FILE: &str = "last_crash.txt";
 
-static LINES: Mutex<(VecDeque<String>, usize)> = Mutex::new((VecDeque::new(), 0));
+/// One line of the log, and how many times it came again.
+struct Line {
+    text: String,
+    again: u32,
+    /// When it last came again.
+    last: String,
+}
+
+/// "2026-11-06 10:22:01.123", which every line starts with.
+const TIMESTAMP_LEN: usize = 23;
+
+fn message_of(text: &str) -> &str {
+    text.get(TIMESTAMP_LEN..).unwrap_or(text)
+}
+
+impl Line {
+    fn message(&self) -> &str {
+        message_of(&self.text)
+    }
+}
+
+/// The lines, and their size in bytes.
+static LINES: Mutex<(VecDeque<Line>, usize)> = Mutex::new((VecDeque::new(), 0));
 static CRASH_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// The tracing layer that keeps the recent log.
@@ -62,13 +84,34 @@ impl Visit for Fields<'_> {
     }
 }
 
-fn push(line: String) {
+/// How far back a line is looked for to be counted again instead of written again (a failing
+/// loop often logs two or three lines in turn).
+const REPEATS_WITHIN: usize = 4;
+
+fn push(text: String) {
     let mut kept = LINES.lock().unwrap_or_else(|e| e.into_inner());
-    kept.1 += line.len() + 1;
-    kept.0.push_back(line);
+    // The same line over and over (a request failing offline, ten times a second) would push
+    // everything else out: count it instead.
+    if let Some(same) = kept
+        .0
+        .iter_mut()
+        .rev()
+        .take(REPEATS_WITHIN)
+        .find(|l| l.message() == message_of(&text))
+    {
+        same.again += 1;
+        same.last = text.get(..TIMESTAMP_LEN).unwrap_or_default().to_owned();
+        return;
+    }
+    kept.1 += text.len() + 1;
+    kept.0.push_back(Line {
+        text,
+        again: 0,
+        last: String::new(),
+    });
     while kept.1 > MAX_BYTES {
         match kept.0.pop_front() {
-            Some(old) => kept.1 -= old.len() + 1,
+            Some(old) => kept.1 -= old.text.len() + 1,
             None => break,
         }
     }
@@ -79,7 +122,10 @@ pub fn recent() -> String {
     let kept = LINES.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = String::with_capacity(kept.1);
     for line in &kept.0 {
-        out.push_str(line);
+        out.push_str(&line.text);
+        if line.again > 0 {
+            let _ = write!(out, " (+{} more, last {})", line.again, line.last);
+        }
         out.push('\n');
     }
     out
@@ -149,14 +195,14 @@ impl crate::Core {
         let _ = crate::files::remove_file(self.data_dir.join(CRASH_FILE)).await;
     }
 
-    /// Send a problem report to a chat: `message` (what happened, the app version…) as a
-    /// message and, with `include_log`, the recent log (and the last crash) as a text file.
+    /// Send a problem report to a chat: `message` (what happened, the app version…) or, with
+    /// `include_log`, the recent log (and the last crash) as a text file with `message` as its
+    /// caption: one event, so trying again after a failure doesn't send half of it twice.
     pub async fn send_report(&self, room_id: &str, message: &str, include_log: bool) -> Result<()> {
         let room = self.room(room_id)?;
-        room.send(
-            matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(message),
-        )
-        .await?;
+        use matrix_sdk::ruma::events::room::message::{
+            RoomMessageEventContent, TextMessageEventContent,
+        };
         if include_log {
             let mut text = String::new();
             if let Some(crash) = self.last_crash().await {
@@ -171,11 +217,16 @@ impl crate::Core {
                 name,
                 &mime::TEXT_PLAIN_UTF_8,
                 text.into_bytes(),
-                matrix_sdk::attachment::AttachmentConfig::new(),
+                matrix_sdk::attachment::AttachmentConfig::new()
+                    .caption(Some(TextMessageEventContent::plain(message))),
             )
             .await?;
-            self.dismiss_crash().await;
+        } else {
+            room.send(RoomMessageEventContent::text_plain(message))
+                .await?;
         }
+        // Told, with or without its details: not asked about again at the next start.
+        self.dismiss_crash().await;
         Ok(())
     }
 }
@@ -192,10 +243,27 @@ mod tests {
         assert_eq!(civil_date(11_016), (2000, 2, 29));
     }
 
+    // One test: they share the log.
     #[test]
-    fn keeps_the_latest() {
+    fn counts_repeats_and_keeps_the_latest() {
+        let line = |ms: u32, text: &str| format!("2026-11-06 10:22:01.{ms:03} {text}");
+        push(line(1, "folding: request failed"));
+        push(line(2, "folding: waiting"));
+        for ms in 3..100 {
+            push(line(ms, "folding: request failed"));
+        }
+        let log = recent();
+        assert_eq!(log.matches("folding: request failed").count(), 1, "{log}");
+        assert!(
+            log.contains("folding: request failed (+97 more, last 2026-11-06 10:22:01.099)"),
+            "{log}"
+        );
+
         for i in 0..20_000 {
-            push(format!("line {i:05} {}", "x".repeat(40)));
+            push(format!(
+                "2026-11-06 10:22:01.123 line {i:05} {}",
+                "x".repeat(40)
+            ));
         }
         let log = recent();
         assert!(log.len() <= MAX_BYTES);

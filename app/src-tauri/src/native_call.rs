@@ -16,6 +16,9 @@ pub fn native_calls() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+// Sync commands touching the call are `async` for Tauri: they run on a worker thread, not the
+// window's. Before, "Watch" waited on a stuck video decoder (LiveKit locks) and froze the whole
+// window (2026-12-21).
 fn with_call(f: impl FnOnce(&alwy_call::NativeCall)) -> Result<(), String> {
     match CALL.lock().unwrap().as_ref() {
         Some(call) => {
@@ -147,7 +150,7 @@ pub async fn native_call_leave() -> Result<(), String> {
     unsupported()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_mic(on: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_mic(on));
@@ -158,7 +161,7 @@ pub fn native_call_set_mic(on: bool) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_deafened(deafened: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_deafened(deafened));
@@ -169,7 +172,7 @@ pub fn native_call_set_deafened(deafened: bool) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_muted_for_me(user_id: String, muted: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_muted_for_me(&user_id, muted));
@@ -181,7 +184,7 @@ pub fn native_call_set_muted_for_me(user_id: String, muted: bool) -> Result<(), 
 }
 
 /// How loud one person is for us (gain).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_volume(user_id: String, volume: f32) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_volume(&user_id, volume));
@@ -192,8 +195,23 @@ pub fn native_call_set_volume(user_id: String, volume: f32) -> Result<(), String
     }
 }
 
+/// "Microphone volume" (gain, 1 = unchanged) of the native engine's microphone.
+#[tauri::command(async)]
+pub fn native_call_set_mic_gain(gain: f32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        alwy_call::set_mic_gain(gain);
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = gain;
+        unsupported()
+    }
+}
+
 /// How loud others' soundboard sounds are for us (gain).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_soundboard_volume(volume: f32) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_soundboard_volume(volume));
@@ -205,7 +223,7 @@ pub fn native_call_set_soundboard_volume(volume: f32) -> Result<(), String> {
 }
 
 /// Hear others' soundboard sounds or not (the volume slider at 0).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_soundboard_off(off: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     return with_call(|c| c.set_soundboard_off(off));
@@ -217,7 +235,7 @@ pub fn native_call_set_soundboard_off(off: bool) -> Result<(), String> {
 }
 
 /// Devices and audio processing changed in the settings: applied to the call live.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_setup(setup: serde_json::Value) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -318,7 +336,7 @@ pub async fn native_call_set_screen(
 }
 
 /// What our screen share really sends (encoder, frame rate, size, what limits it), or null.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_screen_stats() -> Option<serde_json::Value> {
     #[cfg(target_os = "linux")]
     return alwy_call::screen_send_stats().and_then(|s| serde_json::to_value(s).ok());
@@ -328,7 +346,7 @@ pub fn native_call_screen_stats() -> Option<serde_json::Value> {
 
 /// The shared screen's sound: `{choice: {kind: all|none|app, app?}, apps: [{id, name}]}`, or
 /// null when it has none.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_screen_sound() -> Result<serde_json::Value, String> {
     #[cfg(target_os = "linux")]
     {
@@ -342,7 +360,7 @@ pub fn native_call_screen_sound() -> Result<serde_json::Value, String> {
     unsupported()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_set_screen_sound(choice: serde_json::Value) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -358,7 +376,7 @@ pub fn native_call_set_screen_sound(choice: serde_json::Value) -> Result<(), Str
 }
 
 /// Watch someone's shared screen or not; hear its sound or not, and how loud (gain).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_watch_screen(
     identity: String,
     watch: bool,
@@ -399,7 +417,7 @@ fn screen_quality(
 }
 
 /// Change a screen share's quality while sharing.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_screen_quality(
     fps: Option<u32>,
     max_bitrate: Option<u64>,
@@ -419,7 +437,7 @@ pub fn native_call_screen_quality(
 }
 
 /// Draw our own screen share's preview (hidden by default).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_screen_preview(on: bool) {
     #[cfg(target_os = "linux")]
     alwy_call::set_screen_preview(on);
@@ -429,7 +447,7 @@ pub fn native_call_screen_preview(on: bool) {
 
 /// Where each call picture is on screen (key → [width, height, cover 0/1] in screen pixels):
 /// pictures missing here aren't made, the others no larger than their box.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_call_views(views: std::collections::HashMap<String, [u32; 3]>) {
     #[cfg(target_os = "linux")]
     alwy_call::set_views(

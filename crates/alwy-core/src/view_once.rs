@@ -38,6 +38,14 @@ struct Viewed {
     events: Vec<String>,
 }
 
+/// Is this event content a view-once photo or video?
+pub(crate) fn is_view_once(content: &serde_json::Value) -> bool {
+    content
+        .get(crate::names::VIEW_ONCE)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
 /// Watch for "viewed" events about our own view-once messages (once per signed-in client).
 pub(crate) fn install(client: &Client) {
     client.add_event_handler(|event: Raw<AnySyncTimelineEvent>, room: Room| async move {
@@ -82,7 +90,7 @@ async fn maybe_delete(room: &Room, target: OwnedEventId) -> Result<()> {
         .get_field::<serde_json::Value>("content")
         .ok()
         .flatten()
-        .is_some_and(|c| c.get(crate::names::VIEW_ONCE).and_then(|v| v.as_bool()) == Some(true));
+        .is_some_and(|c| is_view_once(&c));
     if !ours || !view_once {
         return Ok(());
     }
@@ -148,11 +156,6 @@ impl crate::Core {
             crate::offline::write_global(&self.client()?, VIEWED_ONCE, json!({ "events": viewed }))
                 .await?;
         }
-        room.send_raw(
-            VIEW_ONCE_VIEWED,
-            json!({ "m.relates_to": { "rel_type": "m.reference", "event_id": event } }),
-        )
-        .await?;
-        Ok(())
+        crate::offline::write_viewed(&room, event.as_str()).await
     }
 }

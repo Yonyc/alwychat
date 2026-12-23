@@ -12,8 +12,10 @@ class ViewOnce {
     this.opened = new Set([...this.opened, ...ids]);
   }
 
-  /** Mark opened at once (the viewer shows it), then tell the core. */
+  /** It's on screen (not just tapped: one that can't load stays unopened): mark it opened,
+   * then tell the core. */
   open(roomId: string, eventId: string) {
+    if (this.opened.has(eventId)) return;
     this.opened = new Set([...this.opened, eventId]);
     void openViewOnce(roomId, eventId).catch((e) => console.warn("view once", e));
   }

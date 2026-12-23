@@ -111,6 +111,8 @@ class PushService : FirebaseMessagingService() {
     const val REPLY_KEY = "reply"
     /** Notification extra: the event IDs it shows. */
     const val EVENTS = "com.alwy.chat.events"
+    /** Notification extra: when its newest message disappears (ms), if it does. */
+    const val VANISHES = "com.alwy.chat.vanishes"
 
     /**
      * One notification per chat, as a conversation: each new message is added to the ones
@@ -120,7 +122,7 @@ class PushService : FirebaseMessagingService() {
       val manager = NotificationManagerCompat.from(context)
       if (!manager.areNotificationsEnabled()) return
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val channel = NotificationChannel(CHANNEL, "Messages", NotificationManager.IMPORTANCE_HIGH)
+        val channel = NotificationChannel(CHANNEL, label(context, "channel_messages", "Messages"), NotificationManager.IMPORTANCE_HIGH)
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
       }
       val roomId = n.getString("room_id")
@@ -139,7 +141,9 @@ class PushService : FirebaseMessagingService() {
       // The chat's conversation shortcut: its name and photo for the bubble (and Android's
       // conversation section).
       val chat = Chat(roomName ?: sender, n.optString("avatar").ifEmpty { null }, roomName != null)
-      post(context, roomId, eventId, style, silent = !n.optBoolean("noisy", true), onlyAlertOnce = false, chat = chat)
+      // A disappearing message's notification goes with it. (0: the message stays.)
+      val vanishes = if (n.isNull("vanishes_at")) 0L else n.optLong("vanishes_at")
+      post(context, roomId, eventId, style, silent = !n.optBoolean("noisy", true), onlyAlertOnce = false, chat = chat, vanishesAt = vanishes)
     }
 
     /** The messages a chat's notification on screen already shows (their event IDs). */
@@ -169,6 +173,7 @@ class PushService : FirebaseMessagingService() {
     fun post(
       context: Context, roomId: String, eventId: String, style: NotificationCompat.MessagingStyle,
       silent: Boolean, onlyAlertOnce: Boolean, chat: Chat? = null, openBubble: Boolean = false,
+      vanishesAt: Long = 0,
     ) {
       val manager = NotificationManagerCompat.from(context)
       // Tapping opens the chat (deep link handled in lib.rs).
@@ -194,6 +199,12 @@ class PushService : FirebaseMessagingService() {
       // keep the shortcut and bubble state the notification had.
       val shown = context.getSystemService(NotificationManager::class.java).activeNotifications
         .firstOrNull { it.tag == roomId && it.id == 1 }?.notification
+      // (Posted again after a Reply: it still goes when it would have.)
+      val until = if (chat == null && vanishesAt == 0L) shown?.extras?.getLong(VANISHES) ?: 0L else vanishesAt
+      if (until > 0) {
+        builder.setTimeoutAfter(maxOf(1L, until - System.currentTimeMillis()))
+        builder.addExtras(Bundle().apply { putLong(VANISHES, until) })
+      }
       val shortcut = chat?.let { Bubbles.shortcut(context, roomId, it.name, it.avatar, it.group) }
         ?: (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) shown?.shortcutId else null)
       if (shortcut != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

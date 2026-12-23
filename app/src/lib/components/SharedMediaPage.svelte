@@ -1,18 +1,25 @@
 <script lang="ts">
+  import { timers } from "$lib/stores/timers.svelte";
   import { peek, remember } from "$lib/cache";
   import { tr } from "$lib/i18n/index.svelte";
   import { onMount } from "svelte";
   import FileText from "@lucide/svelte/icons/file-text";
-  import Mic from "@lucide/svelte/icons/mic";
+  import Download from "@lucide/svelte/icons/download";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import Play from "@lucide/svelte/icons/play";
   import Link from "@lucide/svelte/icons/link";
   import MessageSquare from "@lucide/svelte/icons/message-square";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
-  import { fileAction, openExternal, searchStatus, sharedMedia, type KindFilter, type SharedItem } from "$lib/backend";
+  import { openExternal, searchStatus, sharedMedia, type KindFilter, type SharedItem } from "$lib/backend";
   import { formatDuration, formatSize, shortTime } from "$lib/format";
   import { eventMediaUrl } from "$lib/media";
+  import { friendlyError } from "$lib/errors";
+  import { runFileAction } from "$lib/save";
+  import { contextMenu } from "$lib/stores/menu.svelte";
   import FileSheet from "./FileSheet.svelte";
+  import MediaImage from "./MediaImage.svelte";
+  import VoicePlayer from "./VoicePlayer.svelte";
   import MediaViewer from "./MediaViewer.svelte";
   import Page from "./Page.svelte";
   import { onBack } from "$lib/back.svelte";
@@ -25,7 +32,7 @@
   }: { roomId: string; onShow: (eventId: string) => void; onClose: () => void } = $props();
 
   const TABS: { id: KindFilter; label: string }[] = [
-    { id: "media", label: tr("Photos & videos") },
+    { id: "media", label: tr("Media") },
     { id: "files", label: tr("Files") },
     { id: "links", label: tr("Links") },
   ];
@@ -35,12 +42,12 @@
   let items = $state<SharedItem[]>([]);
   let loading = $state(false);
   let done = $state(false);
-  /** The chat's whole history is indexed (else older items are still coming). */
-  let complete = $state(true);
+  /** The chat's whole history is indexed (else older items are still coming); null: not known yet. */
+  let complete = $state<boolean | null>(null);
   let error = $state<string | null>(null);
-  let viewer = $state<number | null>(null);
+  /** The photos as they were when one was opened: new ones arriving don't change it. */
+  let viewer = $state<{ items: SharedItem[]; index: number } | null>(null);
   let fileFor = $state<SharedItem | null>(null);
-  let toast = $state<string | null>(null);
   let generation = 0;
   /** Search in the links' text and file names (Files and Links tabs), over the whole history. */
   let searching = $state(false);
@@ -63,8 +70,9 @@
   }
 
   // Android back closes the file sheet before the page.
+  const sheetOpen = $derived(!!fileFor);
   $effect(() => {
-    if (fileFor) return onBack(() => (fileFor = null));
+    if (sheetOpen) return onBack(() => (fileFor = null));
   });
 
   async function load(reset: boolean) {
@@ -82,7 +90,7 @@
       items = reset ? (searched ? page : remember(`shared:${roomId}:${kind}`, page)) : [...items, ...page];
       done = page.length < PAGE;
     } catch (e) {
-      if (g === generation) error = String(e);
+      if (g === generation) error = friendlyError(e);
     } finally {
       if (g === generation) loading = false;
     }
@@ -99,9 +107,10 @@
     items = peek<SharedItem[]>(`shared:${roomId}:${tab}`) ?? [];
     void load(true);
     // History is indexed in the background: refresh the first page until this chat is done.
+    const look = async () => (complete = (await searchStatus(roomId).catch(() => null))?.chat_done ?? true);
+    void look();
     const timer = setInterval(async () => {
-      complete = (await searchStatus(roomId).catch(() => null))?.chat_done ?? true;
-      if (!complete && items.length < PAGE) void load(true);
+      if (!(await look()) && items.length < PAGE) void load(true);
     }, 4_000);
     return () => clearInterval(timer);
   });
@@ -114,22 +123,17 @@
     return () => observer.disconnect();
   });
 
-  const visual = $derived(items.filter((i) => i.media && (i.kind === "image" || i.kind === "video")));
-
-  function flash(message: string) {
-    toast = message;
-    setTimeout(() => toast === message && (toast = null), 3000);
-  }
+  /** Without what disappears while the page is open. */
+  const shown = $derived(items.filter((i) => !timers.gone(roomId, i.timestamp)));
+  const visual = $derived(shown.filter((i) => i.media && (i.kind === "image" || i.kind === "video")));
 
   async function onFile(item: SharedItem, action: "open" | "save_as" | "downloads") {
     if (!item.media) return;
-    if (action === "open") flash(tr("Opening…"));
-    try {
-      const result = await fileAction(item.media, action);
-      if (result) flash(result.replace(/^Saved to \/home\/[^/]+/, "Saved to ~"));
-    } catch (e) {
-      flash(tr("Couldn't {value}: {e}", { value: action === "open" ? "open" : "save", e: e }));
-    }
+    contextMenu.flash(action === "open" ? tr("Opening…") : tr("Saving…"));
+    const message = await runFileAction(item.media, action);
+    if (message) contextMenu.flash(message);
+    // Opened, or Android's picker was cancelled.
+    else contextMenu.dismissToast();
   }
 
   const host = (url: string) => {
@@ -170,12 +174,15 @@
   {/if}
 
   {#if error}
-    <p class="note error">{error}</p>
+    <div class="note">
+      <p>{tr("Couldn't load this: {error}", { error })}</p>
+      <button class="m-btn" onclick={() => void load(true)}>{tr("Try again")}</button>
+    </div>
   {:else if tab === "media"}
     <div class="grid">
       {#each visual as item, i (item.event_id)}
-        <button class="cell" onclick={() => (viewer = i)} oncontextmenu={(e) => sharedItemMenu(e, roomId, item, onShow)} aria-label={item.kind === "video" ? tr("Play video") : tr("Open photo")}>
-          <img src={eventMediaUrl(item.media!, true)} alt="" loading="lazy" decoding="async" />
+        <button class="cell" onclick={() => (viewer = { items: visual, index: i })} oncontextmenu={(e) => sharedItemMenu(e, roomId, item, onShow)} aria-label={item.kind === "video" ? tr("Play video") : tr("Open photo")}>
+          <MediaImage src={eventMediaUrl(item.media!, true)} lazy />
           {#if item.kind === "video"}
             <span class="badge"><Play size={11} fill="currentColor" />{formatDuration(item.duration_ms)}</span>
           {/if}
@@ -184,13 +191,20 @@
     </div>
   {:else}
     <ul class="list">
-      {#each items as item (item.event_id)}
+      {#each shown as item (item.event_id)}
         <li>
-          {#if tab === "files"}
+          {#if tab === "files" && item.media && (item.kind === "voice" || item.kind === "audio")}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="main sound" oncontextmenu={(e) => sharedItemMenu(e, roomId, item, onShow)}>
+              <VoicePlayer media={item.media} durationMs={item.duration_ms} waveform={[]} own={false} id={item.event_id} name={item.kind === "audio" ? item.filename : null} who={item.sender_name} place={roomId} />
+              <small>{item.sender_name} · {shortTime(item.timestamp)}</small>
+            </div>
+            <button class="show" onclick={() => void onFile(item, "downloads")} aria-label={tr("Save")} title={tr("Save")}><Download size={18} /></button>
+          {:else if tab === "files"}
             <button class="main" onclick={() => (fileFor = item)} oncontextmenu={(e) => sharedItemMenu(e, roomId, item, onShow)}>
-              <span class="icon">{#if item.kind === "voice"}<Mic size={20} />{:else}<FileText size={20} />{/if}</span>
+              <span class="icon"><FileText size={20} /></span>
               <span class="text">
-                <strong>{item.kind === "voice" ? tr("Voice message") : item.filename}</strong>
+                <strong>{item.kind === "voice" ? tr("Voice message") : (item.filename ?? tr("File"))}</strong>
                 <small>{[formatSize(item.size), item.sender_name, shortTime(item.timestamp)].filter(Boolean).join(" · ")}</small>
               </span>
             </button>
@@ -204,32 +218,36 @@
               </span>
             </button>
           {/if}
-          <button class="show" onclick={() => onShow(item.event_id)} aria-label={tr("Show in chat")}><MessageSquare size={18} /></button>
+          <button class="show" onclick={() => onShow(item.event_id)} aria-label={tr("Show in chat")} title={tr("Show in chat")}><MessageSquare size={18} /></button>
         </li>
       {/each}
     </ul>
   {/if}
 
-  {#if !loading && !error && items.length === 0}
+  {#if loading && !error && shown.length === 0}
+    <p class="note loading" aria-label={tr("Loading…")}><LoaderCircle size={28} /></p>
+  {/if}
+  <!-- (Not "none" while older messages are still being read.) -->
+  {#if !loading && !error && shown.length === 0 && complete}
     <p class="note">
       {filter ? tr("Nothing matches “{query}”.", { query: filter }) : tab === "media" ? tr("No photos or videos yet.") : tab === "files" ? tr("No files yet.") : tr("No links yet.")}
     </p>
   {/if}
-  {#if !complete}
+  {#if complete === false}
     <p class="note small">{tr("Still reading older messages: more may appear.")}</p>
   {/if}
   <div bind:this={sentinel} class="sentinel"></div>
-  {#if toast}<p class="toast">{toast}</p>{/if}
 </Page>
 
-{#if viewer !== null}
+{#if viewer}
+  {@const open = viewer}
   <MediaViewer
-    items={visual.map((i) => ({ media: i.media!, kind: i.kind as "image" | "video", caption: null, event_id: i.event_id }))}
+    items={open.items.map((i) => ({ media: i.media!, kind: i.kind as "image" | "video", caption: null, event_id: i.event_id, sender: i.sender_name, timestamp: i.timestamp }))}
     {roomId}
-    index={viewer}
+    index={open.index}
     onClose={() => (viewer = null)}
     onShow={(i) => {
-      const id = visual[i]?.event_id;
+      const id = open.items[i]?.event_id;
       viewer = null;
       if (id) onShow(id);
     }}
@@ -237,7 +255,7 @@
 {/if}
 {#if fileFor}
   {@const item = fileFor}
-  <FileSheet filename={item.filename ?? "File"} onPick={(action) => onFile(item, action)} onClose={() => (fileFor = null)} />
+  <FileSheet filename={item.filename ?? tr("File")} onPick={(action) => onFile(item, action)} onClose={() => (fileFor = null)} />
 {/if}
 
 <style>
@@ -322,11 +340,6 @@
     background: var(--surface-2);
     cursor: pointer;
   }
-  .cell img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
   .badge {
     position: absolute;
     right: 4px;
@@ -365,6 +378,20 @@
   .main:hover,
   .show:hover {
     background: var(--surface-hover);
+  }
+  .sound {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    cursor: default;
+  }
+  .sound:hover {
+    background: none;
+  }
+  /* Under the waveform, past the play button. */
+  .sound small {
+    padding-left: 44px;
+    color: var(--muted);
   }
   .icon {
     display: grid;
@@ -417,20 +444,18 @@
   .note.small {
     font-size: 0.867rem;
   }
-  .note.error {
-    color: var(--danger);
+  .note p {
+    margin: 0 0 12px;
+  }
+  .loading :global(svg) {
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .sentinel {
     height: 1px;
-  }
-  .toast {
-    position: fixed;
-    left: 50%;
-    bottom: 24px;
-    padding: 10px 16px;
-    border-radius: 12px;
-    background: var(--surface-2);
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.3);
-    translate: -50% 0;
   }
 </style>

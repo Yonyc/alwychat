@@ -4,8 +4,12 @@
   import Hash from "@lucide/svelte/icons/hash";
   import LayoutGrid from "@lucide/svelte/icons/layout-grid";
   import Users from "@lucide/svelte/icons/users";
-  import { onBack } from "$lib/back.svelte";
-  import { joinAddress, openDm, type UserResult } from "$lib/backend";
+  import { onDestroy } from "svelte";
+  import { joinAddress, openDm, roomSummary, type UserResult } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
+  import { parseAddress } from "$lib/address";
+  import { contextMenu } from "$lib/stores/menu.svelte";
+  import { spaces } from "$lib/stores/spaces.svelte";
   import { chatList } from "$lib/stores/chatList.svelte";
   import { saved } from "$lib/stores/saved.svelte";
   import CreateRoomPage from "./CreateRoomPage.svelte";
@@ -18,61 +22,70 @@
   let creating = $state<"group" | "space" | null>(null);
   let joining = $state(false);
   let address = $state("");
-  let busy = $state(false);
-  let error = $state<string | null>(null);
+  /** Under the address field: why it didn't work. */
+  let joinError = $state<string | null>(null);
+  /** What we're opening: a person's ID, "saved" or "join". One at a time. */
+  let opening = $state<string | null>(null);
+  let closed = false;
+  onDestroy(() => (closed = true));
 
-  $effect(() => {
-    if (creating) return onBack(() => (creating = null));
-  });
-
-  async function waitFor(id: string) {
+  /** Until a new chat reaches the chat list. True = it's a space (those never do). */
+  async function arrived(id: string): Promise<boolean> {
     const started = Date.now();
-    while (!chatList.rooms.some((r) => r.id === id) && Date.now() - started < 10_000) {
+    for (let turn = 0; Date.now() - started < 10_000; turn++) {
+      if (chatList.rooms.some((r) => r.id === id)) return false;
+      if (spaces.list.some((s) => s.id === id)) return true;
+      // A space inside another one isn't listed anywhere: ask what it is (not known at once).
+      if (turn % 4 === 0 && (await roomSummary(id).catch(() => null))?.is_space) return true;
       await new Promise((r) => setTimeout(r, 250));
     }
+    return false;
   }
 
-  async function message(user: UserResult) {
-    busy = true;
-    error = null;
+  async function open(what: string, get: () => Promise<string>, failed: (reason: string) => void) {
+    if (opening) return;
+    opening = what;
     try {
-      const id = await openDm(user.user_id);
-      await waitFor(id);
-      onOpen(id);
+      const id = await get();
+      const isSpace = await arrived(id);
+      // Gone elsewhere meanwhile: don't pull us out of what we're doing.
+      if (!closed) onOpen(id, isSpace);
     } catch (e) {
-      error = tr("Couldn't start the chat: {e}", { e: e });
+      failed(friendlyError(e));
     } finally {
-      busy = false;
+      opening = null;
     }
   }
 
-  async function openSaved() {
-    busy = true;
-    error = null;
-    try {
-      const id = await saved.open();
-      await waitFor(id);
-      onOpen(id);
-    } catch (e) {
-      error = tr("Couldn't open Saved messages: {e}", { e: e });
-    } finally {
-      busy = false;
-    }
-  }
+  const message = (user: UserResult) =>
+    open(user.user_id, () => openDm(user.user_id), (reason) =>
+      contextMenu.flash(tr("Couldn't start the chat: {e}", { e: reason }), closed ? undefined : { label: tr("Try again"), run: () => message(user) }),
+    );
 
-  async function join() {
+  const openSaved = () =>
+    open("saved", () => saved.open(), (reason) => contextMenu.flash(tr("Couldn't open Saved messages: {e}", { e: reason })));
+
+  function join() {
     if (!address.trim()) return;
-    busy = true;
-    error = null;
-    try {
-      const id = await joinAddress(address);
-      await waitFor(id);
-      onOpen(id, !chatList.rooms.some((r) => r.id === id));
-    } catch (e) {
-      error = tr("Couldn't join: {e}", { e: e });
-    } finally {
-      busy = false;
+    joinError = null;
+    if (!parseAddress(address)) {
+      joinError = tr("That's not a chat address. It looks like #name:server, or a link someone sent you.");
+      return;
     }
+    const id = parseAddress(address)!.id;
+    void open("join", () => joinAddress(address), (reason) => {
+      joinError = /not found|no chat has this address/i.test(reason) || reason === tr("No chat has this address. Check the spelling.")
+        ? tr("No chat found at {address}. Check the spelling, or ask for the link again.", { address: id })
+        : tr("Couldn't join: {e}", { e: reason });
+      if (closed) contextMenu.flash(joinError);
+    });
+  }
+
+  /** A group's link pasted in the people search. */
+  function joinPasted(text: string) {
+    address = text;
+    joining = true;
+    join();
   }
 </script>
 
@@ -84,24 +97,24 @@
     <span class="m-icon"><LayoutGrid size={20} /></span
     ><span class="m-text"><strong>{tr("New space")}</strong><small>{tr("Group chats and voice channels together")}</small></span>
   </button>
-  <button class="m-row" onclick={openSaved} disabled={busy}>
+  <button class="m-row" onclick={openSaved} disabled={!!opening}>
     <span class="m-icon"><Bookmark size={20} /></span
     ><span class="m-text"><strong>{tr("Saved messages")}</strong><small>{tr("Notes and things to keep, only you see them")}</small></span>
   </button>
-  <button class="m-row" onclick={() => (joining = !joining)}>
+  <button class="m-row" onclick={() => (joining = !joining)} aria-expanded={joining}>
     <span class="m-icon"><Hash size={20} /></span
     ><span class="m-text"><strong>{tr("Join with an address")}</strong><small>{tr("#name:server, or a matrix.to link")}</small></span>
   </button>
   {#if joining}
     <form class="join" onsubmit={(e) => (e.preventDefault(), join())}>
-      <input class="m-input" bind:value={address} placeholder={tr("#room:server or https://matrix.to/#/…")} autocapitalize="off" spellcheck="false" />
-      <button class="m-btn" disabled={!address.trim() || busy}>{tr("Join")}</button>
+      <input class="m-input" bind:value={address} placeholder={tr("#name:server or https://matrix.to/#/…")} aria-label={tr("Address")} aria-invalid={!!joinError} oninput={() => (joinError = null)} autocapitalize="off" spellcheck="false" />
+      <button class="m-btn" disabled={!address.trim() || !!opening}>{opening === "join" ? tr("Joining…") : tr("Join")}</button>
     </form>
+    {#if joinError}<p class="m-error" role="alert" {@attach (node) => node.scrollIntoView({ block: "center", behavior: "smooth" })}>{joinError}</p>{/if}
   {/if}
 
   <h3 class="m-section">{tr("Message someone")}</h3>
-  <UserPicker onPick={(u) => !busy && message(u)} />
-  {#if error}<p class="m-error">{error}</p>{/if}
+  <UserPicker {opening} onPick={message} onAddress={joinPasted} />
 </Page>
 
 {#if creating}

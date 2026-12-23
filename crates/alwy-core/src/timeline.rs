@@ -1,6 +1,9 @@
 //! The open chat: a live timeline streamed to the UI as diffs, plus sending, replies and reactions.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt;
@@ -8,7 +11,9 @@ use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::ruma::{
     OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId,
     api::client::receipt::create_receipt::v3::ReceiptType,
-    events::room::message::{MessageType, RoomMessageEventContent},
+    events::room::message::{
+        MessageType, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    },
 };
 use matrix_sdk_ui::timeline::{
     EventSendState, EventTimelineItem, MembershipChange, MsgLikeKind, RoomExt, Timeline,
@@ -61,7 +66,10 @@ pub enum EntryKind {
     Message(Box<MessageEntry>),
     /// A small centred line: joins, leaves, name changes…
     Notice {
+        /// In English: for a `what` the UI doesn't know, and pages kept by older versions.
         text: String,
+        #[serde(flatten)]
+        about: Notice,
         /// A link after the text: "theme" (opens the theme picker).
         #[serde(skip_serializing_if = "Option::is_none")]
         action: Option<&'static str>,
@@ -74,6 +82,70 @@ pub enum EntryKind {
     TimelineStart,
     /// Something we don't render; kept so indices match.
     Hidden,
+}
+
+/// What a notice says, for the UI to put in its own language.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Notice {
+    pub what: &'static str,
+    /// Who it's about: the person who joined, was removed, changed something, called…
+    pub name: String,
+    /// That person is us.
+    pub mine: bool,
+    /// The new name ("renamed") or the theme's id ("theme").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+impl Notice {
+    fn new(what: &'static str, name: &str, mine: bool) -> Self {
+        Self {
+            what,
+            name: name.to_owned(),
+            mine,
+            value: None,
+        }
+    }
+
+    fn entry(self) -> EntryKind {
+        EntryKind::Notice {
+            text: self.english(),
+            action: (self.what == "theme").then_some("theme"),
+            about: self,
+        }
+    }
+
+    fn english(&self) -> String {
+        let Self { what, name, .. } = self;
+        let value = self.value.as_deref().unwrap_or_default();
+        match *what {
+            "joined" => format!("{name} joined"),
+            "left" => format!("{name} left"),
+            "invited" => format!("{name} was invited"),
+            "removed" => format!("{name} was removed"),
+            "banned" => format!("{name} was banned"),
+            "renamed" => format!("{name} is now {value}"),
+            "name_removed" => format!("{name} removed their display name"),
+            // The preset id, capitalised: the UI's names.
+            "theme" if !value.is_empty() => {
+                let mut chars = value.chars();
+                let first = chars.next().map(|c| c.to_uppercase().to_string());
+                format!(
+                    "{name} changed the theme to {}{}",
+                    first.unwrap_or_default(),
+                    chars.as_str()
+                )
+            }
+            "theme" => format!("{name} changed the chat theme"),
+            "quick_reaction" => format!("{name} changed the quick reaction"),
+            "nickname" => format!("{name} changed a nickname"),
+            "disappearing" => format!("{name} changed disappearing messages"),
+            "dates" => format!("{name} changed the chat's dates"),
+            "missed_call" => format!("📞 Missed call from {name}"),
+            _ if self.mine => "📞 You started a call".to_owned(),
+            _ => format!("📞 {name} started a call"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,7 +164,8 @@ pub struct MessageEntry {
     pub can_reply: bool,
     /// Our own text message, still editable.
     pub can_edit: bool,
-    /// Our own message, not already deleted.
+    /// Not already deleted, and ours, or our role allows deleting other people's messages
+    /// (say whose it is before deleting: `is_own`).
     pub can_delete: bool,
     pub reply_to: Option<ReplyPreview>,
     pub reactions: Vec<Reaction>,
@@ -104,6 +177,8 @@ pub struct MessageEntry {
     /// Not sent because these people, verified before, reset their encryption since: sending
     /// anyway accepts that (`send_despite_identity_changes`).
     pub identity_changed: Vec<String>,
+    /// Why a failed message wasn't sent, in words the UI can explain.
+    pub send_error: Option<SendError>,
     /// People (not us) whose latest read receipt is on this message.
     pub seen_by: Vec<Reader>,
     /// Mentions us (or @room), per our push rules.
@@ -119,6 +194,8 @@ pub struct ThreadInfo {
     pub latest_sender: Option<String>,
     pub latest_avatar: Option<String>,
     pub latest_text: Option<String>,
+    /// When it was sent (ms): its text goes when a disappearing timer is up.
+    pub latest_timestamp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +324,9 @@ pub struct ReplyPreview {
     /// `None` while the replied-to event is being fetched.
     pub sender_name: Option<String>,
     pub text: Option<String>,
+    /// Who wrote it (user ID) and when (ms), once loaded.
+    pub sender: Option<String>,
+    pub timestamp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +351,82 @@ pub struct Revision {
 pub enum SendState {
     Sending,
     Failed,
+}
+
+/// Why sending failed, sorted so the UI can say it plainly.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SendError {
+    /// The file is over the server's limit (`max` in bytes when known).
+    TooLarge { max: Option<u64> },
+    /// No answer: no connection, or the server is down / unreachable.
+    Offline,
+    /// The server answered with an error of its own (5xx).
+    Server { status: u16 },
+    /// Too many messages too quickly.
+    RateLimited,
+    /// Not allowed to post here (banned, read-only chat, …).
+    Forbidden { message: Option<String> },
+    /// Anything else, with the raw text for "details".
+    Other { message: String },
+}
+
+impl SendError {
+    pub(crate) fn of(error: &matrix_sdk::Error) -> Self {
+        use matrix_sdk::ruma::api::error::{ErrorBody, ErrorKind};
+        if let matrix_sdk::Error::Media(matrix_sdk::media::MediaError::MediaTooLargeToUpload {
+            max,
+            ..
+        }) = error
+        {
+            return Self::TooLarge {
+                max: Some(u64::from(*max)),
+            };
+        }
+        if let matrix_sdk::Error::Http(http) = error
+            && matches!(**http, matrix_sdk::HttpError::Reqwest(_))
+        {
+            return Self::Offline;
+        }
+        if let Some(api) = error.as_client_api_error() {
+            let status = api.status_code.as_u16();
+            let message = match &api.body {
+                ErrorBody::Standard(b) => Some(b.message.clone()).filter(|m| !m.is_empty()),
+                _ => None,
+            };
+            return match api.error_kind() {
+                Some(ErrorKind::TooLarge) => Self::TooLarge { max: None },
+                Some(ErrorKind::LimitExceeded(_)) => Self::RateLimited,
+                Some(ErrorKind::Forbidden) => Self::Forbidden { message },
+                _ if status == 413 => Self::TooLarge { max: None },
+                _ if status == 429 => Self::RateLimited,
+                // Proxies answer 502/503/504 when the homeserver behind them is down.
+                _ if status >= 500 => Self::Server { status },
+                _ => Self::Other {
+                    message: message.unwrap_or_else(|| error.to_string()),
+                },
+            };
+        }
+        Self::text(&error.to_string())
+    }
+
+    /// From a message only (errors kept by the send queue across restarts lose their type).
+    fn text(message: &str) -> Self {
+        let lower = message.to_lowercase();
+        if lower.contains("too large") || lower.contains("m_too_large") || lower.contains(" 413") {
+            Self::TooLarge { max: None }
+        } else if lower.contains("error sending request")
+            || lower.contains("connection")
+            || lower.contains("timed out")
+            || lower.contains("dns")
+        {
+            Self::Offline
+        } else {
+            Self::Other {
+                message: message.to_owned(),
+            }
+        }
+    }
 }
 
 /// The chat currently on screen. One at a time; opening another replaces it.
@@ -366,8 +522,13 @@ impl crate::Core {
             }
         };
 
-        let task = crate::rt::spawn(stream_timeline(timeline.clone(), self.media.clone(), sink))
-            .abort_handle();
+        let task = crate::rt::spawn(stream_timeline(
+            timeline.clone(),
+            self.media.clone(),
+            focus.is_none(),
+            sink,
+        ))
+        .abort_handle();
         let typing_task = crate::rt::spawn(stream_typing(room.clone(), on_typing)).abort_handle();
         let style = self.watch_chat_style(&room, on_style).await;
         let pins = self.watch_pins(&room, on_pins).await;
@@ -407,18 +568,7 @@ impl crate::Core {
     async fn ready_timeline(&self, room_id: &str) -> Result<Option<Arc<Timeline>>> {
         let client = self.client()?;
         let room_id = OwnedRoomId::try_from(room_id).map_err(|_| Error::UnknownRoom)?;
-        let known = self.with_active(|a| {
-            a.chat
-                .as_ref()
-                .filter(|c| c.live && c.room_id == room_id)
-                .map(|c| c.timeline.clone())
-                .or_else(|| {
-                    let kept = a.recent_chats.iter().chain(a.warm_chats.iter());
-                    kept.filter(|(id, _)| *id == room_id)
-                        .map(|(_, t)| t.clone())
-                        .next()
-                })
-        })?;
+        let known = self.with_active(|a| known_timeline(a, &room_id))?;
         let timeline = match known {
             Some(timeline) => timeline,
             None => {
@@ -426,15 +576,7 @@ impl crate::Core {
                 if room.is_space() {
                     return Ok(None);
                 }
-                let timeline = Arc::new(
-                    room.timeline_builder()
-                        .with_focus(TimelineFocus::Live {
-                            hide_threaded_events: true,
-                        })
-                        .build()
-                        .await
-                        .map_err(timeline_err)?,
-                );
+                let timeline = live_timeline(&room).await?;
                 prefill(&timeline).await;
                 self.with_active(|a| {
                     // Opened (or peeked twice) meanwhile: that timeline is the one kept.
@@ -485,12 +627,9 @@ impl crate::Core {
         };
         let items = timeline.items().await;
         let skip = items.len().saturating_sub(PEEK_ITEMS);
-        let mut mapper = Mapper {
-            timeline: timeline.clone(),
-            media: self.media.clone(),
-            readers: HashMap::new(),
-        };
+        let mut mapper = Mapper::new(timeline.clone(), self.media.clone(), true).await;
         mapper.load_readers(items.iter().skip(skip)).await;
+        mapper.look_at_calls(&items);
         Ok(items.iter().skip(skip).map(|i| mapper.entry(i)).collect())
     }
 
@@ -505,19 +644,17 @@ impl crate::Core {
     ) -> Result<()> {
         let room = self.timeline(room_id)?.room().clone();
         let root = OwnedEventId::try_from(root).map_err(|_| Error::UnknownEvent)?;
-        let timeline = Arc::new(
-            room.timeline_builder()
-                .with_focus(TimelineFocus::Thread {
-                    root_event_id: root.clone(),
-                })
-                .build()
-                .await
-                .map_err(timeline_err)?,
-        );
-        let task = crate::rt::spawn(stream_timeline(timeline.clone(), self.media.clone(), sink))
-            .abort_handle();
+        let timeline = thread_timeline(&room, root.clone()).await?;
+        let task = crate::rt::spawn(stream_timeline(
+            timeline.clone(),
+            self.media.clone(),
+            false,
+            sink,
+        ))
+        .abort_handle();
         self.with_active(|a| match a.chat.as_mut() {
             Some(chat) if chat.room_id == room_id => {
+                a.threads.insert(root.clone(), chat.room_id.clone());
                 chat.thread = Some(OpenThread {
                     root,
                     timeline,
@@ -574,21 +711,9 @@ impl crate::Core {
         reply_to: Option<&str>,
         emotes: &[crate::emotes::EmoteInput],
     ) -> Result<()> {
-        let timeline = self.timeline(room_id)?;
+        let timeline = self.sending_timeline(room_id).await?;
         let content = crate::emotes::with_emotes(mentions::compose(body, mentions), emotes);
-        match reply_to {
-            Some(id) => {
-                let event_id = OwnedEventId::try_from(id).map_err(|_| Error::UnknownEvent)?;
-                timeline.send_reply(content, event_id).await
-            }
-            None => {
-                timeline
-                    .send(RoomMessageEventContent::from(content).into())
-                    .await
-            }
-        }
-        .map_err(timeline_err)?;
-        Ok(())
+        send_content(&timeline, content, reply_to).await
     }
 
     /// Start sharing our live location in a chat for `duration_ms`, with a first position.
@@ -643,6 +768,7 @@ impl crate::Core {
         room_id: &str,
         geo_uri: &str,
         description: &str,
+        reply_to: Option<&str>,
     ) -> Result<()> {
         use matrix_sdk::ruma::events::room::message::LocationMessageEventContent;
         if !geo_uri.starts_with("geo:") {
@@ -653,14 +779,10 @@ impl crate::Core {
         } else {
             description.trim().to_owned()
         };
-        let content = RoomMessageEventContent::new(MessageType::Location(
+        let content = RoomMessageEventContentWithoutRelation::new(MessageType::Location(
             LocationMessageEventContent::new(body, geo_uri.to_owned()),
         ));
-        self.timeline(room_id)?
-            .send(content.into())
-            .await
-            .map_err(timeline_err)?;
-        Ok(())
+        send_content(&*self.sending_timeline(room_id).await?, content, reply_to).await
     }
 
     /// Add our `key` reaction to an item, or remove it if already there.
@@ -690,27 +812,39 @@ impl crate::Core {
         item_id: &str,
         body: &str,
         mentions: &[MentionInput],
+        emotes: &[crate::emotes::EmoteInput],
     ) -> Result<()> {
-        let timeline = self.timeline(room_id)?;
+        let timeline = self.sending_timeline(room_id).await?;
         let id = parse_item_id(item_id)?;
-        let content = mentions::compose(body, mentions);
-        // A photo, video, file or voice message: only its caption changes (empty = removed).
+        let content = crate::emotes::with_emotes(mentions::compose(body, mentions), emotes);
+        // What it is now, from the timeline, or fetched if that part isn't loaded (its chat was
+        // left meanwhile): a photo edited as a text would become one.
         let items = timeline.items().await;
         let item = items
             .iter()
             .filter_map(|item| item.as_event())
             .find(|e| e.identifier() == id);
-        let is_media = item.is_some_and(|item| {
-            item.content().as_message().is_some_and(|m| {
-                matches!(
-                    m.msgtype(),
-                    MessageType::Image(_)
-                        | MessageType::Video(_)
-                        | MessageType::File(_)
-                        | MessageType::Audio(_)
-                )
-            })
-        });
+        let fetched = match (&item, &id) {
+            (None, TimelineEventItemId::EventId(event)) => {
+                let found = fetched_msgtype(timeline.room(), event).await?;
+                Some(found.ok_or(Error::UnknownEvent)?)
+            }
+            _ => None,
+        };
+        let msgtype = match &item {
+            Some(item) => item.content().as_message().map(|m| m.msgtype()),
+            None => fetched.as_ref(),
+        };
+        // A photo, video, file or voice message: only its caption changes (empty = removed).
+        let is_media = matches!(
+            msgtype,
+            Some(
+                MessageType::Image(_)
+                    | MessageType::Video(_)
+                    | MessageType::File(_)
+                    | MessageType::Audio(_)
+            )
+        );
         let edited = if is_media {
             let (caption, formatted_caption) = match content.msgtype {
                 MessageType::Text(text) if !body.trim().is_empty() => {
@@ -726,11 +860,22 @@ impl crate::Core {
         } else {
             EditedContent::RoomMessage(content)
         };
+        if fetched.is_some()
+            && let TimelineEventItemId::EventId(event) = &id
+        {
+            let edit = timeline.room().make_edit_event(event, edited).await;
+            timeline
+                .send(edit.map_err(timeline_err)?)
+                .await
+                .map_err(timeline_err)?;
+            return Ok(());
+        }
         timeline.edit(&id, edited).await.map_err(timeline_err)
     }
 
     /// Send copies of messages from the open chat to `target_room_id` (same content, media
     /// included without re-uploading; replies lose their quote). Returns how many were sent.
+    /// Refused, before anything is sent, with a view-once photo or video among them (ours too).
     pub async fn forward_messages(
         &self,
         room_id: &str,
@@ -742,23 +887,26 @@ impl crate::Core {
         let timeline = self.timeline(room_id).ok();
         let source = self.room(room_id)?;
         let target = self.room(target_room_id)?;
-        let mut sent = 0;
+        let mut copies = Vec::with_capacity(event_ids.len());
         for id in event_ids {
             let event_id = OwnedEventId::try_from(id.as_str()).map_err(|_| Error::UnknownEvent)?;
             let mut msgtype = None;
             if let Some(timeline) = &timeline
                 && let Some(item) = timeline.item_by_event_id(&event_id).await
             {
+                if view_once_of(&item) {
+                    return Err(Error::ViewOnce);
+                }
                 msgtype = item.content().as_message().map(|m| m.msgtype().clone());
             }
             if msgtype.is_none() {
-                msgtype = fetched_msgtype(&source, &event_id).await;
+                msgtype = fetched_msgtype(&source, &event_id).await?;
             }
-            let Some(msgtype) = msgtype else {
-                continue;
-            };
+            copies.extend(msgtype);
+        }
+        let sent = copies.len();
+        for msgtype in copies {
             target.send(RoomMessageEventContent::new(msgtype)).await?;
-            sent += 1;
         }
         Ok(sent)
     }
@@ -804,7 +952,7 @@ impl crate::Core {
             .find(|e| e.transaction_id() == Some(&txn))
             .and_then(|e| e.local_echo_send_handle())
             .ok_or(Error::UnknownEvent)?;
-        self.room(room_id)?.send_queue().set_enabled(true);
+        timeline.room().send_queue().set_enabled(true);
         handle.unwedge().await.map_err(timeline_err)?;
         Ok(())
     }
@@ -857,12 +1005,7 @@ impl crate::Core {
             // Left (or not open yet) while the chat was on screen: what it showed is read,
             // its newest event is in the room's event cache.
             Err(Error::ChatNotOpen) if room_id.starts_with('!') => {
-                let room = self.room(room_id)?;
-                read_everything(&room, receipt).await?;
-                if room.is_marked_unread() {
-                    room.set_unread_flag(false).await?;
-                }
-                return Ok(());
+                return self.read_chat(&self.room(room_id)?).await;
             }
             Err(e) => return Err(e),
         };
@@ -870,8 +1013,13 @@ impl crate::Core {
             if crate::offline::online() {
                 return Err(timeline_err(e));
             }
-            // Offline: read up to the newest message once the connection is back.
-            crate::offline::later_read(timeline.room(), receipt == ReceiptType::ReadPrivate);
+            // Offline: sent once the connection is back.
+            let newest = newest_events(timeline.room()).await?;
+            crate::offline::later_read(
+                timeline.room(),
+                receipt == ReceiptType::ReadPrivate,
+                newest,
+            );
             return Ok(());
         }
         // The live chat hides thread replies, so the SDK's receipt only covers the main
@@ -887,6 +1035,50 @@ impl crate::Core {
             warn!("unthreaded read receipt: {e}");
         }
         Ok(())
+    }
+
+    /// Everything in a chat is read, open or not ("Mark as read" in the chat list): a receipt on
+    /// its newest message and no "marked unread" flag. Offline, both wait for the connection.
+    pub(crate) async fn read_chat(&self, room: &matrix_sdk::Room) -> Result<()> {
+        let receipt = if self.settings().send_read_receipts {
+            ReceiptType::Read
+        } else {
+            ReceiptType::ReadPrivate
+        };
+        let private = receipt == ReceiptType::ReadPrivate;
+        if let Err(e) = read_everything(room, receipt).await {
+            if crate::offline::online() && !crate::offline::is_network(&e) {
+                return Err(e);
+            }
+            crate::offline::later_read(room, private, newest_events(room).await?);
+        }
+        if room.is_marked_unread() {
+            crate::offline::write_unread(room, false).await?;
+        }
+        Ok(())
+    }
+
+    /// The timeline to send to: like `timeline`, but the chat or thread may have been left since
+    /// (a photo still being prepared, a slow connection). What was written there goes there all
+    /// the same, and the chat now open stays as it is.
+    pub(crate) async fn sending_timeline(&self, room_id: &str) -> Result<Arc<Timeline>> {
+        match self.timeline(room_id) {
+            Err(Error::ChatNotOpen) => {}
+            found => return found,
+        }
+        let client = self.client()?;
+        let joined = |id: &OwnedRoomId| {
+            let room = client.get_room(id).filter(|r| !r.is_space());
+            room.ok_or(Error::UnknownRoom)
+        };
+        match self.with_active(|a| elsewhere(room_id, &a.threads))?? {
+            Elsewhere::Chat(id) => match self.with_active(|a| known_timeline(a, &id))? {
+                Some(timeline) => Ok(timeline),
+                // Nothing is loaded into it: sending doesn't wait for the chat's history.
+                None => live_timeline(&joined(&id)?).await,
+            },
+            Elsewhere::Thread { room, root } => thread_timeline(&joined(&room)?, root).await,
+        }
     }
 
     /// The open chat's timeline, or its open thread's when `room_id` is the thread root.
@@ -905,17 +1097,153 @@ impl crate::Core {
     }
 }
 
-/// Unthreaded receipt on the room's newest loaded event (thread replies too), if not sent yet.
-async fn read_everything(room: &matrix_sdk::Room, receipt: ReceiptType) -> Result<()> {
+/// The event a message answers, from the ID the UI gave.
+pub(crate) fn reply_target(reply_to: Option<&str>) -> Result<Option<OwnedEventId>> {
+    reply_to
+        .map(|id| OwnedEventId::try_from(id).map_err(|_| Error::UnknownEvent))
+        .transpose()
+}
+
+/// Send a message, as an answer to `reply_to` if given (in a thread, it stays in the thread).
+async fn send_content(
+    timeline: &Timeline,
+    content: RoomMessageEventContentWithoutRelation,
+    reply_to: Option<&str>,
+) -> Result<()> {
+    match reply_target(reply_to)? {
+        Some(event_id) => timeline.send_reply(content, event_id).await,
+        None => {
+            timeline
+                .send(RoomMessageEventContent::from(content).into())
+                .await
+        }
+    }
+    .map_err(timeline_err)?;
+    Ok(())
+}
+
+/// What makes an event an answer to another. The SDK only does this for messages and
+/// attachments; polls and stickers take it from here.
+pub(crate) struct Answer {
+    pub relation: Relation<RoomMessageEventContentWithoutRelation>,
+    /// `m.mentions` with the person answered, as extra content (these events have no field
+    /// for it): they're notified like for a text reply.
+    pub mentions: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl Answer {
+    /// `room_id`: as given by the UI (a thread root's event ID when answering in a thread).
+    pub(crate) async fn to(
+        timeline: &Timeline,
+        room_id: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Option<Self>> {
+        use matrix_sdk::{
+            room::reply::{EnforceThread, Reply},
+            ruma::events::room::message::{AddMentions, ReplyWithinThread},
+        };
+        let Some(event_id) = reply_target(reply_to)? else {
+            return Ok(None);
+        };
+        let reply = Reply {
+            event_id,
+            enforce_thread: if room_id.starts_with('$') {
+                EnforceThread::Threaded(ReplyWithinThread::Yes)
+            } else {
+                EnforceThread::MaybeThreaded
+            },
+            add_mentions: AddMentions::Yes,
+        };
+        // An empty message is made into the answer, for its relation and mentions.
+        let content = RoomMessageEventContentWithoutRelation::text_plain("");
+        let content = timeline
+            .room()
+            .make_reply_event(content, reply)
+            .await
+            .map_err(timeline_err)?;
+        Ok(Self::of(content))
+    }
+
+    fn of(content: RoomMessageEventContent) -> Option<Self> {
+        let mentions = content
+            .mentions
+            .and_then(|m| serde_json::to_value(m).ok())
+            .map(|m| serde_json::Map::from_iter([("m.mentions".to_owned(), m)]));
+        Some(Self {
+            relation: content.relates_to?,
+            mentions,
+        })
+    }
+}
+
+/// The newest events of a chat, for saying how far it was read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct Newest {
+    /// Of any kind, thread replies included: for the read receipt (what the server counts).
+    pub event: Option<OwnedEventId>,
+    /// The newest one with a place of its own in the conversation: where the "New messages"
+    /// line goes (the "fully read" position).
+    pub message: Option<OwnedEventId>,
+}
+
+pub(crate) async fn newest_events(room: &matrix_sdk::Room) -> Result<Newest> {
     let (cache, _handles) = room
         .event_cache()
         .await
         .map_err(|e| Error::Timeline(e.to_string()))?;
-    let Some(latest) = cache
+    let event = cache
         .rfind_map_event_in_memory_by(|e| e.event_id().map(|id| id.to_owned()))
         .await
-        .map_err(|e| Error::Timeline(e.to_string()))?
-    else {
+        .map_err(|e| Error::Timeline(e.to_string()))?;
+    let message = cache
+        .rfind_map_event_in_memory_by(|e| {
+            has_own_place(e.raw())
+                .then(|| e.event_id().map(|id| id.to_owned()))
+                .flatten()
+        })
+        .await
+        .map_err(|e| Error::Timeline(e.to_string()))?;
+    Ok(Newest {
+        // Nothing of it in memory: the message the chat list shows.
+        event: event.or_else(|| match matrix_sdk::BaseRoom::latest_event(room) {
+            matrix_sdk::latest_events::LatestEventValue::Remote(e) => {
+                e.event_id().map(|id| id.to_owned())
+            }
+            _ => None,
+        }),
+        message,
+    })
+}
+
+/// Shown as a message in the main conversation: not a reaction, an edit or a thread reply.
+fn has_own_place(
+    event: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
+) -> bool {
+    let kind = event.get_field::<String>("type").ok().flatten();
+    if !matches!(
+        kind.as_deref(),
+        Some("m.room.message" | "m.room.encrypted" | "m.sticker" | "org.matrix.msc3381.poll.start")
+    ) {
+        return false;
+    }
+    let content = event.get_field::<serde_json::Value>("content");
+    let relation = content.ok().flatten().and_then(|c| {
+        c.pointer("/m.relates_to/rel_type")
+            .and_then(|r| r.as_str())
+            .map(ToOwned::to_owned)
+    });
+    !matches!(
+        relation.as_deref(),
+        Some("m.thread" | "m.replace" | "m.annotation" | "m.reference")
+    )
+}
+
+/// Unthreaded receipt on the room's newest loaded event (thread replies too), if not sent yet,
+/// and the "fully read" position with it: the "New messages" line is placed by it, so one that
+/// never moved left the line above messages read long ago.
+async fn read_everything(room: &matrix_sdk::Room, receipt: ReceiptType) -> Result<()> {
+    let newest = newest_events(room).await?;
+    let Some(latest) = &newest.event else {
         return Ok(());
     };
     let own = room.own_user_id();
@@ -923,10 +1251,25 @@ async fn read_everything(room: &matrix_sdk::Room, receipt: ReceiptType) -> Resul
     let sent = room
         .load_user_receipt(receipt_kind(&receipt), &thread, own)
         .await?;
-    if sent.is_some_and(|(id, _)| id == latest) {
+    if sent.is_some_and(|(id, _)| id == *latest) {
         return Ok(());
     }
-    room.send_single_receipt(receipt, thread, latest).await?;
+    send_read(room, receipt == ReceiptType::ReadPrivate, newest).await
+}
+
+/// Tell the server how far we read.
+pub(crate) async fn send_read(
+    room: &matrix_sdk::Room,
+    private: bool,
+    newest: Newest,
+) -> Result<()> {
+    let mut receipts = matrix_sdk::room::Receipts::new().fully_read_marker(newest.message);
+    receipts = if private {
+        receipts.private_read_receipt(newest.event)
+    } else {
+        receipts.public_read_receipt(newest.event)
+    };
+    room.send_multiple_receipts(receipts).await?;
     Ok(())
 }
 
@@ -955,6 +1298,52 @@ async fn prefill(timeline: &Timeline) {
             break;
         }
     }
+}
+
+/// The chat's live timeline if there is one: the open chat's, or one kept.
+fn known_timeline(active: &crate::session::Active, room_id: &OwnedRoomId) -> Option<Arc<Timeline>> {
+    let open = active.chat.as_ref();
+    let open = open.filter(|c| c.live && c.room_id == *room_id);
+    let mut kept = active.recent_chats.iter().chain(&active.warm_chats);
+    open.map(|c| c.timeline.clone())
+        .or_else(|| kept.find(|(id, _)| id == room_id).map(|(_, t)| t.clone()))
+}
+
+async fn live_timeline(room: &matrix_sdk::Room) -> Result<Arc<Timeline>> {
+    let builder = room.timeline_builder().with_focus(TimelineFocus::Live {
+        hide_threaded_events: true,
+    });
+    Ok(Arc::new(builder.build().await.map_err(timeline_err)?))
+}
+
+async fn thread_timeline(room: &matrix_sdk::Room, root: OwnedEventId) -> Result<Arc<Timeline>> {
+    let builder = room.timeline_builder().with_focus(TimelineFocus::Thread {
+        root_event_id: root,
+    });
+    Ok(Arc::new(builder.build().await.map_err(timeline_err)?))
+}
+
+/// Where a message goes when its chat or thread isn't the open one (see `sending_timeline`).
+#[derive(Debug, PartialEq)]
+enum Elsewhere {
+    Chat(OwnedRoomId),
+    Thread {
+        room: OwnedRoomId,
+        root: OwnedEventId,
+    },
+}
+
+/// `id`: a chat's ID, or a thread's first message, whose chat `threads` tells. A thread we don't
+/// know the chat of is an error: better not sent than sent somewhere else.
+fn elsewhere(id: &str, threads: &HashMap<OwnedEventId, OwnedRoomId>) -> Result<Elsewhere> {
+    if id.starts_with('!') {
+        return OwnedRoomId::try_from(id)
+            .map(Elsewhere::Chat)
+            .map_err(|_| Error::UnknownRoom);
+    }
+    let root = OwnedEventId::try_from(id).map_err(|_| Error::ChatNotOpen)?;
+    let room = threads.get(&root).cloned().ok_or(Error::ChatNotOpen)?;
+    Ok(Elsewhere::Thread { room, root })
 }
 
 /// The live timeline kept for `room_id` (opened recently, or made ready by a peek), if any.
@@ -994,37 +1383,167 @@ fn keep_recent(active: &mut crate::session::Active) {
 async fn stream_timeline(
     timeline: Arc<Timeline>,
     media: Arc<MediaRegistry>,
+    live: bool,
     mut sink: impl FnMut(Vec<ListDiff<TimelineEntry>>) + Send,
 ) {
-    let (initial, stream) = timeline.subscribe().await;
-    let mut mapper = Mapper {
-        timeline: timeline.clone(),
-        media,
-        readers: HashMap::new(),
-    };
-    mapper.load_readers(initial.iter()).await;
+    let (mut items, stream) = timeline.subscribe().await;
+    let mut mapper = Mapper::new(timeline.clone(), media, live).await;
+    mapper.load_readers(items.iter()).await;
+    mapper.look_at_calls(&items);
     sink(vec![ListDiff::Reset {
-        values: initial.iter().map(|i| mapper.entry(i)).collect(),
+        values: items.iter().map(|i| mapper.entry(i)).collect(),
     }]);
 
     let mut stream = std::pin::pin!(stream);
-    while let Some(diffs) = stream.next().await {
+    loop {
+        // A ring nobody answered becomes a missed call when it stops ringing: look again then.
+        let wait = mapper.next_ring_end.map_or(0, |at| {
+            // A second more: the answer may come right at the end.
+            at.saturating_sub(now_ms()).saturating_add(1_000)
+        });
+        let diffs = tokio::select! {
+            diffs = stream.next() => match diffs {
+                Some(diffs) => diffs,
+                None => return,
+            },
+            () = crate::rt::sleep(std::time::Duration::from_millis(wait)),
+                if mapper.next_ring_end.is_some() => Vec::new(),
+        };
         mapper
             .load_readers(diffs.iter().flat_map(|d| diff_values(d)))
             .await;
-        sink(diffs.into_iter().map(|d| mapper.diff(d)).collect());
+        for diff in &diffs {
+            diff.clone().apply(&mut items);
+        }
+        let roles_changed = diffs
+            .iter()
+            .flat_map(|d| diff_values(d))
+            .any(|i| is_power_levels(i))
+            && mapper.refresh_role().await;
+        let calls_changed = mapper.look_at_calls(&items);
+        let mut out: Vec<_> = diffs.into_iter().map(|d| mapper.diff(d)).collect();
+        // Rows already sent that now read differently.
+        for (index, item) in items.iter().enumerate() {
+            if calls_changed.contains(item.unique_id().0.as_str())
+                || roles_changed && item.as_event().is_some_and(|e| !e.is_own())
+            {
+                out.push(ListDiff::Set {
+                    index,
+                    value: mapper.entry(item),
+                });
+            }
+        }
+        if !out.is_empty() {
+            sink(out);
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now()
+        .get()
+        .into()
+}
+
+/// The chat's roles changed.
+fn is_power_levels(item: &TimelineItem) -> bool {
+    matches!(
+        item.as_event().map(|e| e.content()),
+        Some(TimelineItemContent::OtherState(s))
+            if s.content().event_type().to_string() == "m.room.power_levels"
+    )
+}
+
+/// A call-related row of a 1:1 chat, oldest first.
+#[derive(Debug)]
+enum CallRow<'a> {
+    /// Someone rang us (`key`: the row's), until `ends`.
+    Ring {
+        key: &'a str,
+        ends: u64,
+        declined: bool,
+    },
+    /// One of our devices joined the call.
+    Joined,
+}
+
+/// The rings nobody answered (their rows' keys), and when the next one still ringing ends. A
+/// ring is missed once it's over without us having declined it or joined the call before the
+/// next one: only what the chat's own events say.
+fn missed_calls<'a>(
+    rows: impl DoubleEndedIterator<Item = CallRow<'a>>,
+    now: u64,
+) -> (HashSet<String>, Option<u64>) {
+    let mut missed = HashSet::new();
+    let mut next_end: Option<u64> = None;
+    let mut joined_after = false;
+    for row in rows.rev() {
+        match row {
+            CallRow::Joined => joined_after = true,
+            CallRow::Ring {
+                key,
+                ends,
+                declined,
+            } => {
+                if !joined_after && !declined {
+                    if ends > now {
+                        next_end = Some(next_end.map_or(ends, |e| e.min(ends)));
+                    } else {
+                        missed.insert(key.to_owned());
+                    }
+                }
+                joined_after = false;
+            }
+        }
+    }
+    (missed, next_end)
+}
+
+/// `item` as a call row: a ring by someone else, or our own join.
+fn call_row<'a>(item: &'a TimelineItem, own: &matrix_sdk::ruma::UserId) -> Option<CallRow<'a>> {
+    let event = item.as_event()?;
+    let content = || {
+        event
+            .original_json()
+            .and_then(|j| j.get_field::<serde_json::Value>("content").ok().flatten())
+    };
+    match event.content() {
+        TimelineItemContent::RtcNotification { declined_by, .. } if !event.is_own() => {
+            let content = content()?;
+            // (One ringing only other people, into a group call, isn't one we missed.)
+            if content.get("notification_type").and_then(|t| t.as_str()) != Some("ring")
+                || !crate::rtc::rings_for(&content, own)
+            {
+                return None;
+            }
+            let lifetime = content.get("lifetime").and_then(|l| l.as_u64());
+            let lifetime = lifetime
+                .unwrap_or(crate::rtc::RING_LIFETIME.as_millis() as u64)
+                .min(crate::rtc::MAX_RING_LIFETIME.as_millis() as u64);
+            Some(CallRow::Ring {
+                key: &item.unique_id().0,
+                ends: u64::from(event.timestamp().0).saturating_add(lifetime),
+                declined: declined_by.iter().any(|u| u == own),
+            })
+        }
+        // (Also in a form the SDK can't read: an answer overlooked would say "missed".)
+        other if event.is_own() => {
+            let is_membership = other.event_type_str().as_deref() == Some(crate::rtc::CALL_MEMBER);
+            (is_membership && crate::rtc::in_call(&content()?)).then_some(CallRow::Joined)
+        }
+        _ => None,
     }
 }
 
 /// Names of people typing in `room` (never us), until the task is aborted.
 /// Notice for our own `com.alwy.chat.room.*` state events (theme, quick reaction, nicknames).
-fn custom_state_verb(event_type: &str) -> Option<&'static str> {
+fn custom_state_notice(event_type: &str) -> Option<&'static str> {
     match event_type {
-        t if t == crate::custom::THEME => Some("changed the chat theme"),
-        t if t == crate::custom::QUICK_REACTION => Some("changed the quick reaction"),
-        t if t == crate::custom::NICKNAMES => Some("changed a nickname"),
-        t if t == crate::names::DISAPPEARING => Some("changed disappearing messages"),
-        t if t == crate::names::COUNTDOWNS => Some("changed the chat's dates"),
+        t if t == crate::custom::THEME => Some("theme"),
+        t if t == crate::custom::QUICK_REACTION => Some("quick_reaction"),
+        t if t == crate::custom::NICKNAMES => Some("nickname"),
+        t if t == crate::names::DISAPPEARING => Some("disappearing"),
+        t if t == crate::names::COUNTDOWNS => Some("dates"),
         _ => None,
     }
 }
@@ -1048,9 +1567,58 @@ struct Mapper {
     media: Arc<MediaRegistry>,
     /// Display names and avatars of people with read receipts, loaded before each batch.
     readers: HashMap<OwnedUserId, Reader>,
+    /// Our role lets us delete other people's messages.
+    can_delete_others: bool,
+    /// Calls that rang here and weren't answered are "missed" (live view of a 1:1 chat).
+    tells_missed: bool,
+    /// Rows (keys) of missed calls, and when the ring still going on ends.
+    missed: HashSet<String>,
+    next_ring_end: Option<u64>,
 }
 
 impl Mapper {
+    /// `live`: the chat up to now, not the surroundings of an older message.
+    async fn new(timeline: Arc<Timeline>, media: Arc<MediaRegistry>, live: bool) -> Self {
+        let room = timeline.room();
+        // A view around an old message may stop right after a ring, before our answer.
+        let tells_missed = live && room.is_direct().await.unwrap_or(false);
+        let mut mapper = Self {
+            timeline,
+            media,
+            readers: HashMap::new(),
+            can_delete_others: false,
+            tells_missed,
+            missed: HashSet::new(),
+            next_ring_end: None,
+        };
+        mapper.refresh_role().await;
+        mapper
+    }
+
+    /// Read our role in the chat again; true if what it allows here changed.
+    async fn refresh_role(&mut self) -> bool {
+        let room = self.timeline.room();
+        let can = room
+            .power_levels()
+            .await
+            .is_ok_and(|p| p.user_can_redact_event_of_other(room.own_user_id()));
+        std::mem::replace(&mut self.can_delete_others, can) != can
+    }
+
+    /// Find the missed calls; returns the rows for which that changed.
+    fn look_at_calls(&mut self, items: &eyeball_im::Vector<Arc<TimelineItem>>) -> HashSet<String> {
+        if !self.tells_missed {
+            return HashSet::new();
+        }
+        let own = self.timeline.room().own_user_id();
+        let rows: Vec<_> = items.iter().filter_map(|i| call_row(i, own)).collect();
+        let (missed, next_ring_end) = missed_calls(rows.into_iter(), now_ms());
+        let changed = missed.symmetric_difference(&self.missed).cloned().collect();
+        self.missed = missed;
+        self.next_ring_end = next_ring_end;
+        changed
+    }
+
     fn diff(&mut self, diff: VectorDiff<Arc<TimelineItem>>) -> ListDiff<TimelineEntry> {
         match diff {
             VectorDiff::Append { values } => ListDiff::Append {
@@ -1092,7 +1660,10 @@ impl Mapper {
             TimelineItemKind::Virtual(VirtualTimelineItem::TimelineStart) => {
                 EntryKind::TimelineStart
             }
-            TimelineItemKind::Event(event) => self.event(event),
+            TimelineItemKind::Event(event) => {
+                let missed = self.missed.contains(&item.unique_id().0);
+                self.event(event, missed)
+            }
         };
         TimelineEntry {
             key: item.unique_id().0.clone(),
@@ -1100,7 +1671,7 @@ impl Mapper {
         }
     }
 
-    fn event(&mut self, event: &EventTimelineItem) -> EntryKind {
+    fn event(&mut self, event: &EventTimelineItem, missed_call: bool) -> EntryKind {
         let name = sender_name(event);
         match event.content() {
             TimelineItemContent::MsgLike(msg) => {
@@ -1116,6 +1687,7 @@ impl Mapper {
                                 thumbnail: None,
                                 mimetype: c.info.mimetype.clone(),
                                 filename: c.body.clone(),
+                                view_once: false,
                             },
                         );
                         MessageContent::Sticker {
@@ -1182,6 +1754,10 @@ impl Mapper {
                     })
                     .collect();
                 let reply_to = msg.in_reply_to.as_ref().map(|r| {
+                    let loaded = match &r.event {
+                        TimelineDetails::Ready(e) => Some(e),
+                        _ => None,
+                    };
                     let (sender_name, text) = match &r.event {
                         TimelineDetails::Ready(e) => (
                             Some(profile_name(&e.sender_profile, e.sender.localpart())),
@@ -1199,9 +1775,12 @@ impl Mapper {
                         event_id: r.event_id.to_string(),
                         sender_name,
                         text,
+                        sender: loaded.map(|e| e.sender.to_string()),
+                        timestamp: loaded.map(|e| e.timestamp.0.into()),
                     }
                 });
                 let mut identity_changed = Vec::new();
+                let mut send_error = None;
                 let mut upload_progress = None;
                 let send_state = match event.send_state() {
                     Some(EventSendState::NotSentYet { progress }) => {
@@ -1218,6 +1797,18 @@ impl Mapper {
                             matrix_sdk::QueueWedgeError::from(&**error)
                         {
                             identity_changed = users.iter().map(ToString::to_string).collect();
+                        } else {
+                            send_error = Some(match &**error {
+                                matrix_sdk::Error::SendQueueWedgeError(w) => match &**w {
+                                    matrix_sdk::QueueWedgeError::GenericApiError { msg } => {
+                                        SendError::text(msg)
+                                    }
+                                    other => SendError::Other {
+                                        message: other.to_string(),
+                                    },
+                                },
+                                e => SendError::of(e),
+                            });
                         }
                         Some(SendState::Failed)
                     }
@@ -1237,7 +1828,8 @@ impl Mapper {
                     only_emojis: event.contains_only_emojis(),
                     can_reply: event.can_be_replied_to(),
                     can_edit: event.is_editable(),
-                    can_delete: event.is_own() && !matches!(msg.kind, MsgLikeKind::Redacted),
+                    can_delete: !redacted
+                        && (event.is_own() || self.can_delete_others && event.event_id().is_some()),
                     content,
                     reply_to,
                     reactions,
@@ -1245,6 +1837,7 @@ impl Mapper {
                     local: event.is_local_echo(),
                     upload_progress,
                     identity_changed,
+                    send_error,
                     seen_by: event
                         .read_receipts()
                         .iter()
@@ -1268,76 +1861,60 @@ impl Mapper {
                                 _ => None,
                             }),
                             latest_text: latest.map(|e| summary(&e.content)),
+                            latest_timestamp: latest.map(|e| e.timestamp.0.into()),
                         }
                     }),
                 }))
             }
-            TimelineItemContent::MembershipChange(change) => match membership_text(change.change())
-            {
-                Some(verb) => EntryKind::Notice {
-                    text: format!(
-                        "{} {verb}",
-                        change
+            TimelineItemContent::MembershipChange(change) => {
+                match membership_notice(change.change()) {
+                    Some(what) => {
+                        let mine = change.user_id() == self.timeline.room().own_user_id();
+                        let who = change
                             .display_name()
-                            .unwrap_or_else(|| change.user_id().localpart().to_owned())
-                    ),
-                    action: None,
-                },
-                None => EntryKind::Hidden,
-            },
+                            .unwrap_or_else(|| change.user_id().localpart().to_owned());
+                        Notice::new(what, &who, mine).entry()
+                    }
+                    None => EntryKind::Hidden,
+                }
+            }
             TimelineItemContent::ProfileChange(change) => match change.displayname_change() {
-                Some(c) => EntryKind::Notice {
-                    text: match (&c.old, &c.new) {
-                        (Some(old), Some(new)) => format!("{old} is now {new}"),
-                        (None, Some(new)) => format!("{} is now {new}", change.user_id()),
-                        _ => format!("{name} removed their display name"),
-                    },
-                    action: None,
-                },
+                Some(c) => {
+                    let who = match &c.old {
+                        Some(old) => old,
+                        None => change.user_id().localpart(),
+                    };
+                    let what = match &c.new {
+                        Some(_) => "renamed",
+                        None => "name_removed",
+                    };
+                    let mut notice = Notice::new(what, who, event.is_own());
+                    notice.value.clone_from(&c.new);
+                    notice.entry()
+                }
                 // Avatar-only changes are noise in a chat.
                 None => EntryKind::Hidden,
             },
             TimelineItemContent::OtherState(state) => {
                 let kind = state.content().event_type().to_string();
-                if kind == crate::custom::THEME {
-                    // "… changed the theme to Ocean" (the preset id, capitalised: the UI's names).
-                    let preset = event
+                let Some(what) = custom_state_notice(&kind) else {
+                    return EntryKind::Hidden;
+                };
+                let mut notice = Notice::new(what, &name, event.is_own());
+                if what == "theme" {
+                    notice.value = event
                         .original_json()
                         .and_then(|j| j.get_field::<serde_json::Value>("content").ok().flatten())
                         .and_then(|c| {
-                            c.get("preset")
-                                .and_then(|p| p.as_str())
-                                .map(ToOwned::to_owned)
+                            let preset = c.get("preset")?.as_str()?;
+                            (!preset.is_empty()).then(|| preset.to_owned())
                         });
-                    let text = match preset {
-                        Some(p) if !p.is_empty() => {
-                            let mut chars = p.chars();
-                            let first = chars
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_default();
-                            format!("{name} changed the theme to {first}{}", chars.as_str())
-                        }
-                        _ => format!("{name} changed the chat theme"),
-                    };
-                    return EntryKind::Notice {
-                        text,
-                        action: Some("theme"),
-                    };
                 }
-                match custom_state_verb(&kind) {
-                    Some(verb) => EntryKind::Notice {
-                        text: format!("{name} {verb}"),
-                        action: None,
-                    },
-                    None => EntryKind::Hidden,
-                }
+                notice.entry()
             }
             TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
-                EntryKind::Notice {
-                    text: format!("📞 {name} started a call"),
-                    action: None,
-                }
+                let what = if missed_call { "missed_call" } else { "call" };
+                Notice::new(what, &name, event.is_own()).entry()
             }
             _ => EntryKind::Hidden,
         }
@@ -1405,6 +1982,7 @@ impl Mapper {
                         thumbnail: thumbnail.cloned(),
                         mimetype,
                         filename: filename.to_owned(),
+                        view_once: view_once_of(event),
                     },
                 );
             };
@@ -1551,7 +2129,7 @@ fn view_once_of(event: &EventTimelineItem) -> bool {
     event
         .original_json()
         .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok().flatten())
-        .is_some_and(|c| c.get(crate::names::VIEW_ONCE).and_then(|v| v.as_bool()) == Some(true))
+        .is_some_and(|c| crate::view_once::is_view_once(&c))
 }
 
 fn gallery_of(event: &EventTimelineItem) -> Option<GalleryRef> {
@@ -1660,13 +2238,13 @@ fn plain_text(content: &TimelineItemContent) -> String {
     }
 }
 
-fn membership_text(change: Option<MembershipChange>) -> Option<&'static str> {
+fn membership_notice(change: Option<MembershipChange>) -> Option<&'static str> {
     Some(match change? {
         MembershipChange::Joined | MembershipChange::InvitationAccepted => "joined",
         MembershipChange::Left => "left",
-        MembershipChange::Invited => "was invited",
-        MembershipChange::Kicked | MembershipChange::KickedAndBanned => "was removed",
-        MembershipChange::Banned => "was banned",
+        MembershipChange::Invited => "invited",
+        MembershipChange::Kicked | MembershipChange::KickedAndBanned => "removed",
+        MembershipChange::Banned => "banned",
         _ => return None,
     })
 }
@@ -1762,6 +2340,113 @@ fn without_html_quote(html: &str) -> &str {
 }
 
 #[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_left_chat_or_thread_is_still_the_right_one() {
+        let room = OwnedRoomId::try_from("!a:x.org").unwrap();
+        let root = OwnedEventId::try_from("$root").unwrap();
+        let threads = HashMap::from([(root.clone(), room.clone())]);
+        assert_eq!(
+            elsewhere("!a:x.org", &threads).unwrap(),
+            Elsewhere::Chat(room.clone())
+        );
+        // A thread stays a thread, in its own chat.
+        assert_eq!(
+            elsewhere("$root", &threads).unwrap(),
+            Elsewhere::Thread { room, root }
+        );
+        // Unknown: an error, never the open chat or a main conversation.
+        for id in ["$other", "", "a:x.org"] {
+            assert!(
+                matches!(elsewhere(id, &threads), Err(Error::ChatNotOpen)),
+                "{id}"
+            );
+        }
+    }
+
+    fn ring(key: &'static str, ends: u64, declined: bool) -> CallRow<'static> {
+        CallRow::Ring {
+            key,
+            ends,
+            declined,
+        }
+    }
+
+    #[test]
+    fn missed_calls_are_the_unanswered_ones() {
+        let missed = |rows: Vec<CallRow<'static>>, now| {
+            let (keys, next) = missed_calls(rows.into_iter(), now);
+            let mut keys: Vec<_> = keys.into_iter().collect();
+            keys.sort();
+            (keys, next)
+        };
+        // Still ringing: not missed yet, look again when it ends.
+        assert_eq!(missed(vec![ring("a", 100, false)], 50), (vec![], Some(100)));
+        assert_eq!(
+            missed(vec![ring("a", 100, false)], 100),
+            (vec!["a".to_owned()], None)
+        );
+        // Answered (even from the "Join" banner, later) or declined.
+        assert_eq!(
+            missed(vec![ring("a", 100, false), CallRow::Joined], 200),
+            (vec![], None)
+        );
+        assert_eq!(missed(vec![ring("a", 100, true)], 200), (vec![], None));
+        // An answer counts for the last ring before it only.
+        let rows = vec![
+            CallRow::Joined,
+            ring("a", 100, false),
+            ring("b", 200, false),
+            CallRow::Joined,
+        ];
+        assert_eq!(missed(rows, 300), (vec!["a".to_owned()], None));
+    }
+
+    #[test]
+    fn notices_say_what_and_who() {
+        let mut theme = Notice::new("theme", "Sam", false);
+        theme.value = Some("ocean".into());
+        let json = serde_json::to_value(theme.entry()).unwrap();
+        assert_eq!(json["type"], "notice");
+        assert_eq!(json["text"], "Sam changed the theme to Ocean");
+        assert_eq!(json["what"], "theme");
+        assert_eq!(json["value"], "ocean");
+        assert_eq!(json["action"], "theme");
+        let call = |what, mine| Notice::new(what, "Sam", mine).english();
+        assert_eq!(call("call", true), "📞 You started a call");
+        assert_eq!(call("call", false), "📞 Sam started a call");
+        assert_eq!(call("missed_call", false), "📞 Missed call from Sam");
+    }
+
+    #[test]
+    fn the_new_messages_line_goes_to_a_message() {
+        let raw = |json: serde_json::Value| {
+            matrix_sdk::ruma::serde::Raw::new(&json)
+                .unwrap()
+                .cast_unchecked()
+        };
+        let message = |relation: serde_json::Value| {
+            raw(serde_json::json!({
+                "type": "m.room.message",
+                "content": { "msgtype": "m.text", "body": "hi", "m.relates_to": relation },
+            }))
+        };
+        assert!(has_own_place(&message(serde_json::Value::Null)));
+        let reply = serde_json::json!({ "m.in_reply_to": { "event_id": "$1" } });
+        assert!(has_own_place(&message(reply)));
+        for kind in ["m.thread", "m.replace"] {
+            let relation = serde_json::json!({ "rel_type": kind, "event_id": "$1" });
+            assert!(!has_own_place(&message(relation)), "{kind}");
+        }
+        assert!(!has_own_place(&raw(
+            serde_json::json!({ "type": "m.reaction", "content": {} })
+        )));
+    }
+}
+
+#[cfg(test)]
 mod reply_quote_tests {
     use super::{without_html_quote, without_plain_quote};
 
@@ -1800,19 +2485,28 @@ fn utd_reason(message: &matrix_sdk_ui::timeline::EncryptedMessage) -> &'static s
     }
 }
 
-/// A message's content, fetched from the store or the server (decrypted).
+/// A message's content, fetched from the store or the server (decrypted). `None`: not found,
+/// or not a message. An error for a view-once photo or video, which isn't passed on.
 async fn fetched_msgtype(
     room: &matrix_sdk::Room,
     event_id: &OwnedEventId,
-) -> Option<matrix_sdk::ruma::events::room::message::MessageType> {
+) -> Result<Option<MessageType>> {
     use matrix_sdk::ruma::events::{
         AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
     };
-    let event = room.load_or_fetch_event(event_id, None).await.ok()?;
-    match event.raw().deserialize().ok()? {
-        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-            SyncMessageLikeEvent::Original(e),
-        )) => Some(e.content.msgtype),
-        _ => None,
+    let Ok(event) = room.load_or_fetch_event(event_id, None).await else {
+        return Ok(None);
+    };
+    let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncMessageLikeEvent::Original(message),
+    ))) = event.raw().deserialize()
+    else {
+        return Ok(None);
+    };
+    let content = event.raw().get_field::<serde_json::Value>("content");
+    let view_once = matches!(content, Ok(Some(c)) if crate::view_once::is_view_once(&c));
+    if view_once {
+        return Err(Error::ViewOnce);
     }
+    Ok(Some(message.content.msgtype))
 }

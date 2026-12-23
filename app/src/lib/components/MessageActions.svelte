@@ -16,6 +16,8 @@
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Plus from "@lucide/svelte/icons/plus";
   import EmojiPicker from "./EmojiPicker.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { pullToClose } from "$lib/pullToClose";
   import type { MessageEntry } from "$lib/backend";
 
   export interface Actions {
@@ -60,7 +62,7 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" transition:fade={{ duration: 140 }} onclick={onClose}></div>
-<div class="sheet" role="dialog" aria-label={tr("Message actions")} transition:fly={{ y: 40, duration: 200 }}>
+<div class="sheet" use:focusTrap use:pullToClose={{ onClose }} role="dialog" aria-label={tr("Message actions")} transition:fly={{ y: 40, duration: 200 }}>
   <div class="grip"></div>
   <!-- Who and when: the only place to see it for a message that's just a link, on a phone. -->
   <p class="when">{msg.is_own ? tr("You") : msg.sender_name} · {messageStamp(msg.timestamp)}</p>
@@ -121,10 +123,19 @@
     z-index: 41;
     width: min(520px, 100%);
     padding: 8px 12px 16px;
+    border-top: 1px solid var(--border);
     border-radius: 22px 22px 0 0;
     background: var(--surface);
     box-shadow: 0 -12px 40px rgb(0 0 0 / 0.4);
-    translate: -50% 0;
+    translate: -50% var(--drag, 0px);
+    transition: translate 0.18s var(--ease);
+    /* Sideways, split screen, huge text: it scrolls rather than running off the top. */
+    max-height: calc(var(--app-height, 100dvh) - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .sheet:global(.dragging) {
+    transition: none;
   }
   .grip {
     width: 36px;

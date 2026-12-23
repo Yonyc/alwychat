@@ -1,9 +1,16 @@
+<script lang="ts" module>
+  // Kept while the app runs, so going back (or sending that fails) doesn't lose what was written.
+  let kept = $state("");
+</script>
+
 <script lang="ts">
   // "Report a problem": what happened + the app's recent technical log, sent to a chat the
   // user picks (usually the person who helps them with AlwyChat). Nothing goes anywhere else.
   import { tr } from "$lib/i18n/index.svelte";
+  import { saved } from "$lib/stores/saved.svelte";
   import Bug from "@lucide/svelte/icons/bug";
-  import { appVersion, isAndroid, isWeb, sendReport, type RoomSummary } from "$lib/backend";
+  import { appVersion, isAndroid, isIOS, isWeb, sendReport, type RoomSummary } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
   import Page from "./Page.svelte";
   import ForwardPage from "./ForwardPage.svelte";
 
@@ -16,7 +23,6 @@
     onClose: () => void;
   } = $props();
 
-  let text = $state("");
   let includeLog = $state(true);
   let picking = $state(false);
   let sending = $state(false);
@@ -25,6 +31,7 @@
 
   function system() {
     if (isAndroid) return "Android";
+    if (isIOS && !isWeb) return "iOS";
     if (isWeb) return `Web (${navigator.userAgent})`;
     if (/Windows/.test(navigator.userAgent)) return "Windows";
     if (/Mac/.test(navigator.userAgent)) return "macOS";
@@ -37,12 +44,13 @@
     error = null;
     try {
       const version = await appVersion().catch(() => "?");
-      const what = text.trim() || (crashed ? tr("AlwyChat closed unexpectedly.") : "");
+      const what = kept.trim() || (crashed ? tr("AlwyChat closed unexpectedly.") : "");
       const message = `🐞 ${tr("Problem report")}\n${what}\n\nAlwyChat ${version} · ${system()}`;
       await sendReport(room.id, message, includeLog);
-      sent = room.name;
+      sent = saved.title(room.id, room.name);
+      kept = "";
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       sending = false;
     }
@@ -58,7 +66,7 @@
     </div>
   {:else}
     {#if crashed}<p class="m-hint">{tr("AlwyChat closed unexpectedly last time. Sending a report helps fix it.")}</p>{/if}
-    <textarea class="m-input" rows="6" bind:value={text} placeholder={tr("What happened? What were you doing just before?")}></textarea>
+    <textarea class="m-input" rows="6" bind:value={kept} placeholder={tr("What happened? What were you doing just before?")}></textarea>
     <label class="m-row">
       <span class="m-text">
         <strong>{tr("Include the technical log")}</strong>
@@ -66,7 +74,7 @@
       </span>
       <input type="checkbox" role="switch" bind:checked={includeLog} />
     </label>
-    <button class="m-btn" disabled={sending || (!text.trim() && !crashed && !includeLog)} onclick={() => (picking = true)}>
+    <button class="m-btn" disabled={sending || (!kept.trim() && !crashed && !includeLog)} onclick={() => (picking = true)}>
       {sending ? tr("Sending…") : tr("Choose who to send it to")}
     </button>
     <p class="m-hint">{tr("The report is sent as a message in the chat you pick, for example to the person who helps you with AlwyChat.")}</p>

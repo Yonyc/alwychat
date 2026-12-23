@@ -2,57 +2,80 @@
   import { tr } from "$lib/i18n/index.svelte";
   import Plus from "@lucide/svelte/icons/plus";
   import X from "@lucide/svelte/icons/x";
+  import { tick, onMount, untrack } from "svelte";
   import { createPoll } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
+  import type { Composer } from "$lib/stores/composer.svelte";
   import Page from "./Page.svelte";
 
-  let { roomId, onClose }: { roomId: string; onClose: () => void } = $props();
-
-  let question = $state("");
-  let answers = $state(["", ""]);
-  let disclosed = $state(true);
-  let multiple = $state(false);
+  /** `box`: the message bar it was opened from. It keeps the poll until it's sent, so going back
+   * by mistake loses nothing. */
+  let { box: given, onClose }: { box: Composer; onClose: () => void } = $props();
+  // (Its chat, even if another one opens meanwhile.)
+  const box = untrack(() => given);
+  const poll = (box.poll ??= { question: "", answers: ["", ""], disclosed: true, multiple: false }) && box.poll;
   let sending = $state(false);
   let error = $state<string | null>(null);
 
-  const filled = $derived(answers.filter((a) => a.trim()).length);
-  const ready = $derived(question.trim() && filled >= 2 && !sending);
+  const filled = $derived(poll.answers.filter((a) => a.trim()).length);
+  const ready = $derived(poll.question.trim() && filled >= 2 && !sending);
 
-  async function send(event: SubmitEvent) {
+  let form = $state<HTMLFormElement>();
+  /** The question (0) or an answer (1…). */
+  const focusRow = (i: number) => form?.querySelectorAll<HTMLInputElement>("input:not([type=checkbox])")[i]?.focus();
+  onMount(() => void tick().then(() => focusRow(0)));
+
+  /** Enter goes to the next row, adding one after the last: only the button (or Ctrl+Enter)
+   * sends. */
+  async function onKey(event: KeyboardEvent, row: number) {
+    if (event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
+    if (event.ctrlKey || event.metaKey) return send();
+    if (row === poll.answers.length && poll.answers[row - 1].trim() && row < 20) {
+      poll.answers.push("");
+      await tick();
+    }
+    focusRow(row + 1);
+  }
+
+  async function send(event?: SubmitEvent) {
+    event?.preventDefault();
     if (!ready) return;
     sending = true;
     error = null;
     try {
-      await createPoll(roomId, question, answers, disclosed, multiple);
+      const { question, answers, disclosed, multiple } = $state.snapshot(poll);
+      await createPoll(box.id, question, answers, disclosed, multiple, box.replyTo?.item_id ?? null);
+      box.poll = null;
+      box.replyTo = null;
       onClose();
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
       sending = false;
     }
   }
 </script>
 
 <Page title={tr("New poll")} {onClose}>
-  <form onsubmit={send}>
+  <form bind:this={form} onsubmit={send}>
     <label class="field">
       <span>{tr("Question")}</span>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input bind:value={question} placeholder={tr("Ask something")} maxlength="300" autofocus />
+      <input bind:value={poll.question} placeholder={tr("Ask something")} maxlength="300" enterkeyhint="next" onkeydown={(e) => onKey(e, 0)} />
     </label>
 
     <span class="caption">{tr("Answers")}</span>
-    {#each answers as _, i (i)}
+    {#each poll.answers as _, i (i)}
       <div class="answer">
-        <input bind:value={answers[i]} placeholder={tr("Answer {value}", { value: i + 1 })} maxlength="200" />
-        {#if answers.length > 2}
-          <button type="button" class="icon" onclick={() => answers.splice(i, 1)} aria-label={tr("Remove answer {value}", { value: i + 1 })}>
+        <input bind:value={poll.answers[i]} placeholder={tr("Answer {value}", { value: i + 1 })} maxlength="200" enterkeyhint="next" onkeydown={(e) => onKey(e, i + 1)} />
+        {#if poll.answers.length > 2}
+          <button type="button" class="icon" onclick={() => poll.answers.splice(i, 1)} aria-label={tr("Remove answer {value}", { value: i + 1 })}>
             <X size={18} />
           </button>
         {/if}
       </div>
     {/each}
-    {#if answers.length < 20}
-      <button type="button" class="add" onclick={() => answers.push("")}><Plus size={18} /> {tr("Add an answer")}</button>
+    {#if poll.answers.length < 20}
+      <button type="button" class="add" onclick={() => (poll.answers.push(""), void tick().then(() => focusRow(poll.answers.length)))}><Plus size={18} /> {tr("Add an answer")}</button>
     {/if}
 
     <label class="toggle">
@@ -60,13 +83,13 @@
         <strong>{tr("Show results while voting")}</strong>
         <small>{tr("Off: results appear only when you end the poll.")}</small>
       </span>
-      <input type="checkbox" role="switch" bind:checked={disclosed} />
+      <input type="checkbox" role="switch" bind:checked={poll.disclosed} />
     </label>
     <label class="toggle">
       <span>
         <strong>{tr("Allow several answers")}</strong>
       </span>
-      <input type="checkbox" role="switch" bind:checked={multiple} />
+      <input type="checkbox" role="switch" bind:checked={poll.multiple} />
     </label>
 
     {#if error}<p class="error">{error}</p>{/if}

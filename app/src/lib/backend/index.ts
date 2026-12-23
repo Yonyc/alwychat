@@ -201,9 +201,14 @@ export const autostartGet = () => invoke<boolean>("autostart_get");
 export const autostartSet = (on: boolean) => invoke<void>("autostart_set", { on });
 /** The call's big picture in the system's full screen (Android: turns with the phone). */
 export const fullScreen = (on: boolean) => invoke<void>("full_screen", { on });
-/** Android app: the photo/video viewer is open, so a phone may turn sideways meanwhile. */
-export const viewerRotation = (on: boolean) =>
-  isAndroid && isTauri ? invoke<void>("viewer_rotation", { on }).catch(() => {}) : Promise.resolve();
+/** Phone apps: something that may turn sideways with the phone is on screen (a photo or video; on
+ * iPhones the call screen too: on Android its full screen does that). One closing leaves it on
+ * while another is still open. */
+let turning = 0;
+export const viewerRotation = (on: boolean) => {
+  turning = Math.max(0, turning + (on ? 1 : -1));
+  return (isAndroid || isIOS) && isTauri ? invoke<void>("viewer_rotation", { on: turning > 0 }).catch(() => {}) : Promise.resolve();
+};
 /** Android: the call's picture-in-picture window wide (screen share) or tall. */
 export const pipShape = (wide: boolean) => invoke<void>("pip_shape", { wide });
 /** Android: going home during a call opens picture-in-picture. */
@@ -262,6 +267,12 @@ export const locationNotification = (
 ) => invoke<void>("location_notification", { active, texts, roomId, endsAt });
 /** Ring one person into the call we're in. */
 export const ringUser = (userId: string) => invoke<void>("ring_user", { userId });
+/** Ring everyone in the group whose call we're in, except us, those already in it and `except`
+ * (user IDs, e.g. who declined when ringing again). One ring for all, lasting 60 s. Answers who
+ * was rung (nobody in a voice channel); each one's "ringing" / "declined" then comes as a
+ * `CallSignal`. Joining a call never rings a group by itself: call this when
+ * `CallConnection.others_in_call` is false. */
+export const ringEveryone = (except: string[] = []) => invoke<string[]>("ring_everyone", { except });
 
 /** Unsent composer text, synced between our devices. */
 export type Draft = { text: string; reply_to?: string | null; updated: number };
@@ -321,7 +332,13 @@ export interface LatestMessage {
   is_own: boolean;
   text: string;
   timestamp: number | null;
+  /** On its way, or waiting for the connection. */
   is_sending: boolean;
+  /** It couldn't be sent (absent in chat lists kept by an older version). */
+  failed?: boolean;
+  /** Written by someone (a disappearing timer covers it), unlike a call or someone joining.
+   *  Missing in a list kept by an older version. */
+  is_message?: boolean;
 }
 
 export interface RoomSummary {
@@ -350,6 +367,11 @@ export interface RoomSummary {
   unread_mentions: number;
   marked_unread: boolean;
   latest: LatestMessage | null;
+  /** Messages of ours wait to be sent or couldn't be, whatever `latest` shows (absent in chat
+   * lists kept by an older version). */
+  has_unsent?: boolean;
+  /** Our role allows writing here; false: hide the composer (absent = yes, as above). */
+  can_send?: boolean;
   /** Upgraded: the new version of this chat, where the conversation continues. */
   successor: string | null;
   /** The older version of this chat (earlier history). */
@@ -383,6 +405,9 @@ export interface ReplyPreview {
   /** null while the replied-to message is loading. */
   sender_name: string | null;
   text: string | null;
+  /** Who wrote it (user ID) and when (ms), once loaded. */
+  sender?: string | null;
+  timestamp?: number | null;
 }
 
 export interface Reaction {
@@ -485,6 +510,7 @@ export interface MessageEntry {
   only_emojis: boolean;
   can_reply: boolean;
   can_edit: boolean;
+  /** Ours, or our role allows deleting other people's messages (`is_own` false: name them). */
   can_delete: boolean;
   reply_to: ReplyPreview | null;
   reactions: Reaction[];
@@ -495,6 +521,8 @@ export interface MessageEntry {
   upload_progress: number | null;
   /** Not sent: these people (verified before) reset their encryption since. */
   identity_changed: string[];
+  /** Why it failed to send (with `send_state: "failed"`). */
+  send_error: SendError | null;
   /** Others whose latest read receipt is this message. */
   seen_by: Reader[];
   /** Mentions us (or @room). */
@@ -507,19 +535,55 @@ export interface MessageEntry {
 export type Effect = "confetti" | "fireworks" | "hearts" | "snowfall" | "rainfall" | "space_invaders";
 export type AppTheme = "system" | "light" | "dark" | "amoled";
 
+/** What a small centred line says. `text` is the same in English, for messages kept from an
+ * older version (no `what`) and for a `what` the UI doesn't know. */
+export interface Notice {
+  what:
+    | "joined"
+    | "left"
+    | "invited"
+    | "removed"
+    | "banned"
+    | "renamed"
+    | "name_removed"
+    | "theme"
+    | "quick_reaction"
+    | "nickname"
+    | "disappearing"
+    | "dates"
+    | "call"
+    | "missed_call";
+  /** Who it's about: who joined, was removed, changed something, called… */
+  name: string;
+  /** That person is us. */
+  mine: boolean;
+  /** "renamed": the new name; "theme": the theme's id (`themes.ts`), absent when it was reset. */
+  value?: string;
+}
+
 export type TimelineEntry = { key: string } & (
   | ({ type: "message" } & MessageEntry)
-  | { type: "notice"; text: string; action?: "theme" }
+  | ({ type: "notice"; text: string; action?: "theme" } & Partial<Notice>)
   | { type: "date_divider"; timestamp: number }
   | { type: "read_marker" }
   | { type: "timeline_start" }
   | { type: "hidden" }
 );
 
-/** Join (or start) the room's call: returns where to connect with livekit-client. */
-/** `encrypted`: encrypt our media end to end (encrypted room). */
+/** Where to connect with livekit-client, and how the call stood when we joined it. */
+export interface CallConnection {
+  url: string;
+  jwt: string;
+  /** Encrypt our media end to end (encrypted room). */
+  encrypted: boolean;
+  /** Joining rang the other person (1:1 chats only, when nobody else was in the call). */
+  rang: boolean;
+  /** Someone else was already in the call. False: we started it (a group then needs `ringEveryone`). */
+  others_in_call: boolean;
+}
+/** Join (or start) the room's call. */
 export const joinCall = (roomId: string, video: boolean) =>
-  invoke<{ url: string; jwt: string; encrypted: boolean; rang: boolean }>("join_call", { roomId, video });
+  invoke<CallConnection>("join_call", { roomId, video });
 
 /** A space's banner (mxc), AlwyChat's own (other apps don't show it). */
 export const spaceBanner = (roomId: string) => invoke<string | null>("space_banner", { roomId });
@@ -571,8 +635,11 @@ export const onCallKey = (handler: (key: CallKey) => void) => listen<CallKey>("c
 export const leaveCall = () => invoke<void>("leave_call");
 export const raiseHand = (raised: boolean) => invoke<void>("raise_hand", { raised });
 export const callReact = (emoji: string, name: string) => invoke<void>("call_react", { emoji, name });
-/** False once the caller left (or we joined on another device), by the server; null: unknown. */
-export const ringActive = (roomId: string) => invoke<boolean | null>("ring_active", { roomId });
+/** What became of a ring: still "ringing", "answered" or "declined" (by any of our devices), or
+ * "over" (the caller gave up: missed). Null: the server couldn't be asked. */
+export type RingState = "ringing" | "answered" | "declined" | "over";
+export const ringState = (roomId: string, notificationId: string | null = null) =>
+  invoke<RingState | null>("ring_state", { roomId, notificationId });
 
 // ── Native calls (Linux desktop: WebKitGTK has no WebRTC, LiveKit runs in Rust) ──────────────
 export interface NativeCallMember {
@@ -743,6 +810,7 @@ export const nativeCallSetMutedForMe = (userId: string, muted: boolean) =>
 export const nativeCallSetSoundboardOff = (off: boolean) => invoke<void>("native_call_set_soundboard_off", { off });
 /** How loud one person / others' soundboard sounds are for us (gain, 1 = as sent). */
 export const nativeCallSetVolume = (userId: string, volume: number) => invoke<void>("native_call_set_volume", { userId, volume });
+export const nativeCallSetMicGain = (gain: number) => invoke<void>("native_call_set_mic_gain", { gain });
 export const nativeCallSetSoundboardVolume = (volume: number) => invoke<void>("native_call_set_soundboard_volume", { volume });
 
 export interface Presence {
@@ -815,6 +883,9 @@ export interface ChatStyle {
   wallpaper: string | null;
   /** Disappearing messages: messages sent since `since` (ms) vanish `timer_ms` after. */
   disappearing: { timer_ms: number; since: number } | null;
+  /** Earlier timers, also once it's off: messages sent from `since` until `until` keep theirs (see
+   * `vanishesAt` in lib/disappearing.ts). Missing in a style saved by an older version. */
+  disappearing_past?: { timer_ms: number; since: number; until: number }[];
   /** Shared dates: countdowns and "days together". */
   countdowns: Countdown[];
   can_edit: boolean;
@@ -824,6 +895,14 @@ export type Countdown = { id: string; title: string; date: string; kind: "until"
 export const setCountdowns = (roomId: string, items: Countdown[]) => invoke<void>("set_countdowns", { roomId, items });
 export const setDisappearing = (roomId: string, timerMs: number | null) =>
   invoke<void>("set_disappearing", { roomId, timerMs });
+/** A chat's disappearing timers, as in its `ChatStyle`. */
+export type ChatTimers = { disappearing: ChatStyle["disappearing"]; disappearing_past: NonNullable<ChatStyle["disappearing_past"]> };
+/** Every chat that has or had a timer (room ID → timers), now and on each change. */
+export function subscribeTimers(onTimers: (timers: Record<string, ChatTimers>) => void) {
+  const channel = new Channel<Record<string, ChatTimers>>();
+  channel.onmessage = onTimers;
+  return invoke<void>("subscribe_timers", { onTimers: channel });
+}
 /** Whether the server deletes this chat's disappearing messages on time (else the sender's app). */
 export const disappearingByServer = (roomId: string) => invoke<boolean>("disappearing_by_server", { roomId });
 
@@ -868,6 +947,8 @@ export interface ThreadInfo {
   latest_sender: string | null;
   latest_avatar: string | null;
   latest_text: string | null;
+  /** When it was sent (ms). */
+  latest_timestamp?: number | null;
 }
 
 export function openChat(
@@ -978,10 +1059,18 @@ export function subscribeSpaces(onSpaces: (spaces: SpaceInfo[]) => void) {
   channel.onmessage = onSpaces;
   return invoke<void>("subscribe_spaces", { onSpaces: channel });
 }
-export function openSpace(spaceId: string, onChildren: (children: SpaceChild[]) => void) {
+/** `onError`: the server couldn't be asked what's in it (`onChildren` then isn't called with an
+ * empty list; it's tried again by itself); null once it worked. */
+export function openSpace(
+  spaceId: string,
+  onChildren: (children: SpaceChild[]) => void,
+  onError: (error: string | null) => void = () => {},
+) {
   const channel = new Channel<SpaceChild[]>();
   channel.onmessage = onChildren;
-  return invoke<void>("open_space", { spaceId, onChildren: channel });
+  const errors = new Channel<string | null>();
+  errors.onmessage = onError;
+  return invoke<void>("open_space", { spaceId, onChildren: channel, onError: errors });
 }
 export const closeSpace = () => invoke<void>("close_space");
 /** A chat the list doesn't show (an upgraded chat's older version): a snapshot. */
@@ -1057,6 +1146,9 @@ export const startSearchBackfill = () => invoke<void>("start_search_backfill");
 export interface PinnedMessage {
   event_id: string;
   sender_name: string;
+  /** Who wrote it (user ID) and when (ms). */
+  sender?: string;
+  timestamp?: number;
   preview: string;
 }
 
@@ -1075,8 +1167,15 @@ export interface PollAnswer {
   voters: Reader[];
 }
 
-export const createPoll = (roomId: string, question: string, answers: string[], disclosed: boolean, multiple: boolean) =>
-  invoke<void>("create_poll", { roomId, question, answers, disclosed, multiple });
+/** `replyTo`: the message it answers (event ID). */
+export const createPoll = (
+  roomId: string,
+  question: string,
+  answers: string[],
+  disclosed: boolean,
+  multiple: boolean,
+  replyTo: string | null = null,
+) => invoke<void>("create_poll", { roomId, question, answers, disclosed, multiple, replyTo });
 export const votePoll = (roomId: string, pollId: string, answers: string[]) =>
   invoke<void>("vote_poll", { roomId, pollId, answers });
 export const endPoll = (roomId: string, pollId: string) => invoke<void>("end_poll", { roomId, pollId });
@@ -1099,8 +1198,8 @@ export const setNickname = (roomId: string, userId: string, nickname: string | n
 
 export const setTyping = (roomId: string, typing: boolean) =>
   invoke<void>("set_typing", { roomId, typing });
-export const editMessage = (roomId: string, itemId: string, body: string, mentions: MentionInput[]) =>
-  invoke<void>("edit_message", { roomId, itemId, body, mentions });
+export const editMessage = (roomId: string, itemId: string, body: string, mentions: MentionInput[], emotes: EmoteInput[] = []) =>
+  invoke<void>("edit_message", { roomId, itemId, body, mentions, emotes });
 export const deleteMessage = (roomId: string, itemId: string) =>
   invoke<void>("delete_message", { roomId, itemId });
 
@@ -1123,6 +1222,10 @@ export interface SendMeta {
   viewOnce?: boolean;
   /** For videos: read by `probeVideo` before sending. */
   video?: VideoMeta | null;
+  /** The message this answers (event ID). For several files, usually only the first one. */
+  replyTo?: string | null;
+  /** Mentions picked while typing the caption: those people are notified, as in a text. */
+  mentions?: MentionInput[];
 }
 
 const base64Of = (blob: Blob) =>
@@ -1132,6 +1235,25 @@ const base64Of = (blob: Blob) =>
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(blob);
   });
+
+export type SendError =
+  | { kind: "too_large"; max: number | null }
+  | { kind: "offline" }
+  | { kind: "server"; status: number }
+  | { kind: "rate_limited" }
+  | { kind: "forbidden"; message: string | null }
+  | { kind: "other"; message: string };
+
+let maxUpload: Promise<number> | null = null;
+/** The biggest file the homeserver takes, in bytes; asked once per run (null when unknown). */
+export function maxUploadSize(): Promise<number | null> {
+  maxUpload ??= invoke<number>("max_upload_size");
+  return maxUpload.catch(() => {
+    maxUpload = null; // offline: ask again next time
+    return null;
+  });
+}
+
 
 /** Send a photo/video/file to the open chat (bytes as a raw IPC body, metadata in headers). */
 export async function sendFile(
@@ -1148,6 +1270,8 @@ export async function sendFile(
     caption: meta.caption ?? null,
     gallery: meta.gallery ?? null,
     view_once: !!meta.viewOnce,
+    reply_to: meta.replyTo ?? null,
+    mentions: meta.mentions ?? [],
     video: meta.video
       ? { width: meta.video.width, height: meta.video.height, duration_ms: meta.video.duration_ms, thumbnail_len: preview?.size ?? 0 }
       : null,
@@ -1167,9 +1291,11 @@ export interface Picked {
 }
 
 /** Send a recorded voice message (base64: the Android webview can't pass raw bytes). */
+/** `replyTo`: the message it answers (event ID). In a thread, pass the root as `roomId` as usual. */
 export async function sendVoice(
   roomId: string,
   recording: { blob: Blob; mime: string; durationMs: number; waveform: number[] },
+  replyTo: string | null = null,
 ) {
   const audio = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -1183,6 +1309,7 @@ export async function sendVoice(
     mime: recording.mime,
     durationMs: recording.durationMs,
     waveform: recording.waveform,
+    replyTo,
   });
 }
 
@@ -1200,6 +1327,8 @@ export async function sendPicked(roomId: string, picked: Picked, meta: SendMeta 
     caption: meta.caption ?? null,
     gallery: meta.gallery ?? null,
     view_once: !!meta.viewOnce,
+    reply_to: meta.replyTo ?? null,
+    mentions: meta.mentions ?? [],
     video: meta.video
       ? {
           width: meta.video.width,
@@ -1245,7 +1374,7 @@ export const saveMedia = (media: string, toGallery: boolean) =>
 
 /** Web version: the browser downloads the (decrypted) file; resolves to where it goes. */
 async function download(media: string): Promise<string> {
-  const name = await invoke<string>("media_filename", { media }).catch(() => "file");
+  const name = await invoke<string>("media_filename", { media }); // refuses view-once media
   const response = await fetch(eventMediaUrl(media));
   if (!response.ok) throw new Error(`download failed (${response.status})`);
   const url = URL.createObjectURL(await response.blob());
@@ -1273,6 +1402,7 @@ export const muteRoom = (roomId: string, until: number | null) => invoke<void>("
 export const unmuteRoom = (roomId: string) => invoke<void>("unmute_room", { roomId });
 export const muteSpace = (spaceId: string, until: number | null) => invoke<void>("mute_space", { spaceId, until });
 export const unmuteSpace = (spaceId: string) => invoke<void>("unmute_space", { spaceId });
+/** `unread` false: "Mark as read" (its messages too, with a read receipt; offline, sent later). */
 export const setMarkedUnread = (roomId: string, unread: boolean) =>
   invoke<void>("set_marked_unread", { roomId, unread });
 
@@ -1309,7 +1439,7 @@ export interface Settings {
   /** Chat themes' backgrounds stand still (this device). */
   still_backgrounds: boolean;
 }
-/** Android: dark system bar icons on a light theme, and the colour behind the bars. */
+/** Phone apps: dark system bar icons on a light theme; Android: the colour behind the bars too. */
 export const setSystemBars = (light: boolean, background: string) =>
   invoke<void>("set_system_bars", { light, background });
 export const getSettings = () => invoke<Settings>("get_settings");
@@ -1354,8 +1484,14 @@ export type EmotePack = { id: string; name: string; avatar: string | null; emote
 /** A custom emoji used in a message being sent (`:shortcode:` in the text). */
 export type EmoteInput = { shortcode: string; url: string };
 export const emotePacks = (roomId: string | null) => invoke<EmotePack[]>("emote_packs", { roomId });
-export const sendSticker = (roomId: string, url: string, body: string, info: Record<string, unknown> | null) =>
-  invoke<void>("send_sticker", { roomId, url, body, info });
+/** `replyTo`: the message it answers (event ID). */
+export const sendSticker = (
+  roomId: string,
+  url: string,
+  body: string,
+  info: Record<string, unknown> | null,
+  replyTo: string | null = null,
+) => invoke<void>("send_sticker", { roomId, url, body, info, replyTo });
 export const addOwnEmote = (shortcode: string, url: string, info: Record<string, unknown> | null, emoticon: boolean, sticker: boolean) =>
   invoke<void>("add_own_emote", { shortcode, url, info, emoticon, sticker });
 export const removeOwnEmote = (shortcode: string) => invoke<void>("remove_own_emote", { shortcode });
@@ -1373,9 +1509,14 @@ export const openExternal = (url: string) => (isBubble ? leaveBubble({ url }) : 
 
 // ── Encryption ───────────────────────────────────────────────────────────────
 
+/** The account's recovery key: unknown (the server couldn't be asked yet), enabled (and this
+ * device has everything), incomplete (it exists, but this device still needs it), disabled
+ * (the account has none). */
+export type RecoveryStatus = "unknown" | "enabled" | "incomplete" | "disabled";
+
 export interface EncryptionStatus {
   device_verified: boolean;
-  recovery: "unknown" | "enabled" | "incomplete" | "disabled";
+  recovery: RecoveryStatus;
   can_verify_with_device: boolean;
 }
 
@@ -1491,8 +1632,11 @@ export interface DeviceInfo {
 }
 
 export interface SecurityStatus {
-  recovery: string;
-  backup: string;
+  recovery: RecoveryStatus;
+  /** This device's use of the key backup. "unknown" = not in use here (see `backup_on_server`). */
+  backup: "unknown" | "creating" | "enabling" | "resuming" | "enabled" | "downloading" | "disabling";
+  /** The account has a key backup, used here or not; null: the server couldn't be asked. */
+  backup_on_server: boolean | null;
   cross_signed: boolean;
 }
 
@@ -1536,6 +1680,11 @@ export const enableRoomEncryption = (roomId: string) => invoke<void>("enable_roo
 export const setNotifyMode = (roomId: string, mode: "all" | "mentions" | "mute" | "default") =>
   invoke<void>("set_notify_mode", { roomId, mode });
 export const reportRoom = (roomId: string, reason: string) => invoke<void>("report_room", { roomId, reason });
+/** Report one person to the server's administrators. Answers "user", or "chat" when the server only
+ * takes reports of chats: `roomId`'s was sent instead, naming them. Without a chat (null) such a
+ * server gives an error ("Your server doesn't support this"). */
+export const reportUser = (userId: string, roomId: string | null, reason: string) =>
+  invoke<"user" | "chat">("report_user", { userId, roomId, reason });
 export const addToSpace = (spaceId: string, roomId: string) => invoke<void>("add_to_space", { spaceId, roomId });
 /** A space's categories (its sub-spaces, Discord-style sections) with their chats. */
 export type SpaceCategory = { id: string; name: string; joined: boolean; children: SpaceChild[] };
@@ -1587,8 +1736,9 @@ export const donateChat = (roomId: string, name: string, avatar: string | null) 
   invoke<void>("donate_chat", { roomId, name, avatar });
 /** Android: images, GIFs and stickers the keyboard inserted, copied like picked files. */
 export const takeKeyboardContent = () => invoke<IncomingShare>("take_keyboard_content");
-export const sendLocation = (roomId: string, geoUri: string, description = "") =>
-  invoke<void>("send_location", { roomId, geoUri, description });
+/** `replyTo`: the message it answers (event ID). */
+export const sendLocation = (roomId: string, geoUri: string, description = "", replyTo: string | null = null) =>
+  invoke<void>("send_location", { roomId, geoUri, description, replyTo });
 
 export type ConnectionStatus = "connecting" | "online" | "offline" | "error";
 export function subscribeConnection(onStatus: (status: ConnectionStatus) => void) {
@@ -1598,6 +1748,10 @@ export function subscribeConnection(onStatus: (status: ConnectionStatus) => void
 }
 /** Back in front: make sure the sync runs. */
 export const resumeSync = () => invoke<void>("resume_sync");
+/** Web: the browser lost the network or is back. The sync waits meanwhile, if the server is really
+ * out of reach (asked again every 30 s, in case the browser is wrong). Nothing in the apps. */
+export const browserOffline = (offline: boolean) =>
+  isWeb ? invoke<void>("browser_offline", { offline }).catch(() => {}) : Promise.resolve();
 /** Resolves to the share's ID, for `updateLiveLocation`. */
 export const startLiveLocation = (roomId: string, durationMs: number, geoUri: string) =>
   invoke<string>("start_live_location", { roomId, durationMs, geoUri });

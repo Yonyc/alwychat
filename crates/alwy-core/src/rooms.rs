@@ -63,6 +63,11 @@ pub struct RoomSummary {
     pub unread_mentions: u64,
     pub marked_unread: bool,
     pub latest: Option<LatestMessage>,
+    /// Messages of ours are still waiting to be sent, or couldn't be (whatever `latest` shows:
+    /// after a restart it's the last one received).
+    pub has_unsent: bool,
+    /// Our role allows writing here (always true for an invite, not joined yet).
+    pub can_send: bool,
     /// The chat was upgraded (tombstone): its new version, where the conversation continues.
     pub successor: Option<String>,
     /// This chat is the upgrade of an older one, which holds the earlier history.
@@ -92,8 +97,17 @@ pub struct LatestMessage {
     pub text: String,
     /// Milliseconds since the Unix epoch.
     pub timestamp: Option<u64>,
+    /// On its way (or waiting for the connection).
     pub is_sending: bool,
+    /// It couldn't be sent.
+    pub failed: bool,
+    /// Something someone wrote (a message, sticker or poll), which a disappearing timer covers;
+    /// not a call or someone joining.
+    pub is_message: bool,
 }
+
+/// What stands in for a message whose timer is up.
+pub(crate) const DISAPPEARED: &str = "Message disappeared";
 
 /// Same shape as `eyeball_im::VectorDiff`, but serializable for the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -134,8 +148,16 @@ pub(crate) async fn stream_chat_list(
     ])));
 
     let (fill, to_fill) = tokio::sync::mpsc::unbounded_channel();
+    let unsent = client
+        .state_store()
+        .load_rooms_with_unsent_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut mapper = Mapper {
         client,
+        unsent,
         listened: HashSet::new(),
         fill,
     };
@@ -184,6 +206,8 @@ struct Mapper {
     client: Client,
     /// Rooms whose latest event we asked the SDK to compute (it's lazy).
     listened: HashSet<matrix_sdk::ruma::OwnedRoomId>,
+    /// Chats with messages of ours not sent yet (from before this start too).
+    unsent: HashSet<matrix_sdk::ruma::OwnedRoomId>,
     /// Joined rooms without a latest event, to load a page of history for.
     fill: tokio::sync::mpsc::UnboundedSender<Room>,
 }
@@ -243,11 +267,45 @@ impl Mapper {
         {
             let _ = self.fill.send(room.clone());
         }
-        summarize(room).await
+        // Only the few chats with something unsent are asked about their queue each time.
+        let sending = matches!(
+            room.latest_event(),
+            LatestEventValue::LocalIsSending(_) | LatestEventValue::LocalCannotBeSent(_)
+        );
+        let has_unsent = (sending || self.unsent.contains(room.room_id())) && unsent(room).await;
+        if has_unsent {
+            self.unsent.insert(room.room_id().to_owned());
+        } else {
+            self.unsent.remove(room.room_id());
+        }
+        summarize(room, has_unsent).await
     }
 }
 
-async fn summarize(room: &Room) -> RoomSummary {
+/// Our role allows sending messages here, as what they really are: encrypted events in an
+/// encrypted chat (their level can differ).
+async fn can_send(room: &Room) -> bool {
+    use matrix_sdk::ruma::events::MessageLikeEventType;
+    let kind = if room.encryption_state().is_encrypted() {
+        MessageLikeEventType::RoomEncrypted
+    } else {
+        MessageLikeEventType::RoomMessage
+    };
+    // Not known yet: let the server decide.
+    room.power_levels()
+        .await
+        .map_or(true, |p| p.user_can_send_message(room.own_user_id(), kind))
+}
+
+/// Messages of ours in this chat's send queue.
+async fn unsent(room: &Room) -> bool {
+    match room.send_queue().subscribe().await {
+        Ok((waiting, _)) => !waiting.is_empty(),
+        Err(_) => false,
+    }
+}
+
+async fn summarize(room: &Room, has_unsent: bool) -> RoomSummary {
     let is_dm = room.is_direct().await.unwrap_or(false);
     let mut avatar = room.avatar_url();
     if avatar.is_none() && is_dm {
@@ -265,6 +323,8 @@ async fn summarize(room: &Room) -> RoomSummary {
     .or_else(|| room.canonical_alias().map(|a| a.to_string()))
     .unwrap_or_else(|| room.room_id().to_string());
 
+    // Read offline: the server hears about it later.
+    let read = crate::offline::read_waits(room.room_id().as_str());
     RoomSummary {
         id: room.room_id().to_string(),
         name,
@@ -293,11 +353,13 @@ async fn summarize(room: &Room) -> RoomSummary {
         is_encrypted: room.encryption_state().is_encrypted(),
         mentions_only: room.cached_user_defined_notification_mode()
             == Some(RoomNotificationMode::MentionsAndKeywordsOnly),
-        unread_messages: room.num_unread_messages(),
-        unread_mentions: room.num_unread_mentions(),
+        unread_messages: if read { 0 } else { room.num_unread_messages() },
+        unread_mentions: if read { 0 } else { room.num_unread_mentions() },
         marked_unread: crate::offline::waiting_flag(room.room_id().as_str(), "unread")
             .unwrap_or_else(|| room.is_marked_unread()),
         latest: latest_message(room, is_dm).await,
+        has_unsent,
+        can_send: room.state() != RoomState::Joined || can_send(room).await,
         successor: room.successor_room().map(|s| s.room_id.to_string()),
         predecessor: room.predecessor_room().map(|p| p.room_id.to_string()),
     }
@@ -327,6 +389,18 @@ async fn latest_message(room: &Room, is_dm: bool) -> Option<LatestMessage> {
     let value = room.latest_event();
     let timestamp = value.timestamp().map(|t| u64::from(t.0));
 
+    let mut failed = false;
+    let is_message = match &value {
+        LatestEventValue::Remote(event) => event
+            .raw()
+            .get_field::<String>("type")
+            .ok()
+            .flatten()
+            .is_some_and(|kind| crate::disappearing::disappears(&kind)),
+        LatestEventValue::LocalHasBeenSent { .. } => true,
+        // Waiting to be sent, or not sent: it hasn't been seen by anyone yet.
+        _ => false,
+    };
     let (sender, text, is_sending): (Option<OwnedUserId>, String, bool) = match &value {
         LatestEventValue::None => return None,
         LatestEventValue::RemoteInvite { inviter, .. } => {
@@ -347,7 +421,8 @@ async fn latest_message(room: &Room, is_dm: bool) -> Option<LatestMessage> {
         | LatestEventValue::LocalCannotBeSent(local)
         | LatestEventValue::LocalHasBeenSent { value: local, .. } => {
             let text = preview(&local.content.deserialize().ok()?)?;
-            (Some(own_id.clone()), text, value.is_unsent())
+            failed = matches!(value, LatestEventValue::LocalCannotBeSent(_));
+            (Some(own_id.clone()), text, value.is_unsent() && !failed)
         }
     };
 
@@ -357,12 +432,21 @@ async fn latest_message(room: &Room, is_dm: bool) -> Option<LatestMessage> {
         _ => None,
     };
 
+    // Its time is up, deleted on the server or not (one from another app never is).
+    let gone = is_message
+        && timestamp.is_some_and(|at| crate::disappearing::gone(room.room_id().as_str(), at));
     Some(LatestMessage {
         sender_name,
         is_own,
-        text: truncate(&text),
+        text: if gone {
+            DISAPPEARED.to_owned()
+        } else {
+            truncate(&text)
+        },
+        is_message,
         timestamp,
         is_sending,
+        failed,
     })
 }
 
@@ -423,8 +507,26 @@ fn message_preview(msgtype: &MessageType) -> String {
         MessageType::Audio(_) => "🎵 Audio".to_owned(),
         MessageType::File(f) => format!("📎 {}", f.filename()),
         MessageType::Location(_) => "📍 Location".to_owned(),
-        MessageType::Emote(e) => format!("* {}", e.body),
+        MessageType::Emote(e) => {
+            let text = crate::html::plain(e.formatted.as_ref());
+            format!("* {}", text.as_deref().unwrap_or(without_quote(&e.body)))
+        }
+        // Without the Markdown symbols the plain version keeps ("**bold**").
+        MessageType::Text(t) => crate::html::plain(t.formatted.as_ref())
+            .unwrap_or_else(|| without_quote(&t.body).to_owned()),
+        MessageType::Notice(n) => crate::html::plain(n.formatted.as_ref())
+            .unwrap_or_else(|| without_quote(&n.body).to_owned()),
         other => other.body().to_owned(),
+    }
+}
+
+/// Some apps still put the message they answer above a reply's own words ("> <@user:server> …",
+/// then a blank line): only the words are the news. Not a quote someone typed themselves.
+fn without_quote(body: &str) -> &str {
+    if body.starts_with("> <@") || body.starts_with("> * <@") {
+        crate::search::strip_reply_fallback(body)
+    } else {
+        body
     }
 }
 
@@ -444,7 +546,8 @@ impl crate::Core {
     /// One chat's summary, for a chat the list doesn't show (the older version of an
     /// upgraded chat): a snapshot, not kept up to date.
     pub async fn room_summary(&self, room_id: &str) -> Result<RoomSummary> {
-        Ok(summarize(&self.room(room_id)?).await)
+        let room = self.room(room_id)?;
+        Ok(summarize(&room, unsent(&room).await).await)
     }
 
     pub(crate) fn room(&self, room_id: &str) -> Result<Room> {
@@ -495,9 +598,15 @@ impl crate::Core {
         Ok(())
     }
 
-    /// Flag a chat as unread (or clear the flag) without touching read receipts.
+    /// "Mark as unread" (only a flag: read receipts stay), or "Mark as read": clears the flag
+    /// and reads the chat's messages.
     pub async fn set_marked_unread(&self, room_id: &str, unread: bool) -> Result<()> {
-        crate::offline::write_unread(&self.room(room_id)?, unread).await
+        let room = self.room(room_id)?;
+        if unread {
+            crate::offline::write_unread(&room, true).await
+        } else {
+            self.read_chat(&room).await
+        }
     }
 
     /// Start streaming the chat list to `sink`. Replaces any previous subscription.
@@ -559,6 +668,29 @@ mod tests {
             message_preview_of(edit, "m.room.message").as_deref(),
             Some("fixed")
         );
+        // A reply shows its own words, not the quote some apps send above them.
+        for (body, html, text) in [
+            ("> <@b:x> Coucou\n> ça va ?\n\nOui !", None, "Oui !"),
+            (
+                "> <@b:x> Coucou\n\nOui !",
+                Some("<mx-reply><blockquote>Coucou</blockquote></mx-reply>Oui !"),
+                "Oui !",
+            ),
+            ("> typed by hand\n\nOui !", None, "> typed by hand\n\nOui !"),
+        ] {
+            let mut reply = serde_json::json!({
+                "msgtype": "m.text", "body": body,
+                "m.relates_to": {"m.in_reply_to": {"event_id": "$old"}},
+            });
+            if let Some(html) = html {
+                reply["format"] = "org.matrix.custom.html".into();
+                reply["formatted_body"] = html.into();
+            }
+            assert_eq!(
+                message_preview_of(reply, "m.room.message").as_deref(),
+                Some(text)
+            );
+        }
         let ring = serde_json::json!({
             "notification_type": "ring", "sender_ts": 1, "lifetime": 30000,
             "m.mentions": {"room": true},

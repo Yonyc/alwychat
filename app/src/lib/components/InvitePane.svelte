@@ -2,6 +2,7 @@
   import { tr, trn } from "$lib/i18n/index.svelte";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
   import { acceptInvite, inviteInfo, leaveRoom, setIgnored, type InviteInfo, type RoomSummary } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
   import Avatar from "./Avatar.svelte";
 
   /** An invite opened from the chat list: who invited us, and Accept / Decline. */
@@ -13,7 +14,8 @@
   }: {
     room: RoomSummary;
     onBack?: () => void;
-    onAccepted: () => void;
+    /** The chat (or space) we're now in. */
+    onAccepted: (roomId: string, isSpace: boolean) => void;
     onDeclined: () => void;
   } = $props();
 
@@ -35,17 +37,20 @@
   async function run(kind: "accept" | "decline" | "block") {
     busy = kind;
     error = null;
+    // Read now: once joined, a space leaves the chat list and `room` with it.
+    const id = room.id;
+    const isSpace = what === "space";
     try {
       if (kind === "accept") {
-        await acceptInvite(room.id);
-        onAccepted();
+        await acceptInvite(id);
+        onAccepted(id, isSpace);
       } else {
-        await leaveRoom(room.id);
+        await leaveRoom(id);
         if (kind === "block" && info) await setIgnored(info.inviter_id, true);
         onDeclined();
       }
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       busy = null;
     }
@@ -60,7 +65,7 @@
     {#if info?.topic}<p class="topic">{info.topic}</p>{/if}
     <p class="who">
       {#if info?.inviter_avatar !== undefined}<Avatar name={inviter} mxc={info?.inviter_avatar ?? null} size={22} />{/if}
-      <span><strong>{inviter}</strong> {tr("invited you to {value}", { value: room.is_dm ? "chat" : `this ${what}` })}</span>
+      <span><strong>{inviter}</strong> {what === "space" ? tr("invited you to this space") : what === "chat" ? tr("invited you to chat") : tr("invited you to this group")}</span>
     </p>
     {#if info && !room.is_dm && info.members}<p class="members">{trn(info.members, "{n} member", "{n} members")}</p>{/if}
     {#if error}<p class="m-error">{error}</p>{/if}

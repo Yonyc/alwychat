@@ -1,8 +1,10 @@
 // Android chat bubbles (Bubbles.kt): float a chat as a chat head that opens over other apps.
+import { previewGone } from "$lib/stores/chatList.svelte";
 import { isAndroid, openBubble, type RoomSummary } from "$lib/backend";
 import { mediaUrl } from "$lib/media";
 import { coreText } from "$lib/coreText";
 import { contextMenu } from "$lib/stores/menu.svelte";
+import { saved } from "$lib/stores/saved.svelte";
 import { tr } from "$lib/i18n/index.svelte";
 
 /** Bubbles need Android 11 (the app's bubble switch and Android's own setting decide the rest). */
@@ -31,10 +33,10 @@ async function photo(mxc: string | null): Promise<string | null> {
 export async function floatChat(room: RoomSummary): Promise<boolean> {
   const { opened, blocked } = await openBubble({
     roomId: room.id,
-    name: room.name,
+    name: saved.title(room.id, room.name),
     avatar: await photo(room.avatar),
     group: !room.is_dm,
-    text: room.latest ? coreText(room.latest.text) : "",
+    text: room.latest && !previewGone(room) ? coreText(room.latest.text) : "",
     sender: room.latest?.sender_name ?? room.name,
   });
   if (blocked) contextMenu.flash(BLOCKED());

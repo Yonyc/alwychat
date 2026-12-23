@@ -35,6 +35,8 @@ pub struct ChatStyle {
     pub wallpaper: Option<String>,
     /// Disappearing messages timer, if on.
     pub disappearing: Option<crate::disappearing::Disappearing>,
+    /// Earlier timers: messages sent under one of them still vanish by it.
+    pub disappearing_past: Vec<crate::disappearing::PastTimer>,
     /// Shared dates: countdowns and "days together" (`com.alwy.chat.room.countdowns`).
     pub countdowns: Vec<Countdown>,
     /// Whether our power level allows changing these.
@@ -219,6 +221,9 @@ async fn chat_style(room: &Room) -> ChatStyle {
         fetch::<CountdownsContent>(room, COUNTDOWNS, ""),
     );
     let log = |what: &str, e: &Error| warn!("couldn't read the chat's {what}: {e}");
+    let disappearing = disappearing
+        .inspect_err(|e| log("disappearing timer", e))
+        .unwrap_or_default();
     let can_edit = match room.power_levels().await {
         Ok(levels) => levels.user_can_send_state(room.own_user_id(), THEME.into()),
         Err(_) => false,
@@ -247,7 +252,8 @@ async fn chat_style(room: &Room) -> ChatStyle {
             .flatten()
             .map(|c| c.nicknames)
             .unwrap_or_default(),
-        disappearing: disappearing.ok().flatten(),
+        disappearing: disappearing.current,
+        disappearing_past: disappearing.past,
         countdowns: countdowns
             .ok()
             .flatten()

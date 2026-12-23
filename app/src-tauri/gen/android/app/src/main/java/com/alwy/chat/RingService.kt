@@ -11,7 +11,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 
 /**
- * Holds an incoming call's notification while it rings (30 s), as a short foreground service.
+ * Holds an incoming call's notification while it rings (a minute), as a short foreground service.
  * Without it, phones like OnePlus freeze the app as soon as the push is handled: the vibration
  * loop, the "is the caller still there?" checks and the end of the ring never ran, and the call
  * stayed on screen after the caller hung up. `IncomingCall` drives the ring; this only keeps the

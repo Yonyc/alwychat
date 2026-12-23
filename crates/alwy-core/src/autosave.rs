@@ -75,8 +75,7 @@ pub(crate) fn install(client: &Client, settings: Arc<Mutex<Settings>>, mark: Pat
                 // A view-once photo is meant to be seen once, not kept.
                 let view_once = serde_json::from_str::<serde_json::Value>(raw.get())
                     .ok()
-                    .and_then(|e| e.get("content")?.get(crate::names::VIEW_ONCE)?.as_bool())
-                    == Some(true);
+                    .is_some_and(|e| e.get("content").is_some_and(crate::view_once::is_view_once));
                 if view_once {
                     return;
                 }

@@ -45,6 +45,39 @@ pub struct UserResult {
     pub avatar: Option<String>,
 }
 
+/// How a report about a person reached the server.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reported {
+    User,
+    /// As a report of the chat, naming them (the server can't take the other kind).
+    Chat,
+}
+
+/// The server's answer means it can't take a report about this person: it doesn't know the
+/// request (older servers), or not this person (some only know their own users).
+fn cannot_report_people(answer: Option<&matrix_sdk::ruma::api::error::ErrorKind>) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    matches!(
+        answer,
+        Some(
+            ErrorKind::Unrecognized
+                | ErrorKind::NotFound
+                | ErrorKind::InvalidParam
+                | ErrorKind::Unknown
+                | ErrorKind::Forbidden
+        )
+    )
+}
+
+/// A chat report's reason that says who it's about.
+fn chat_report_reason(user: &OwnedUserId, reason: &str) -> String {
+    match reason.trim() {
+        "" => user.to_string(),
+        reason => format!("{user}: {reason}"),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InviteInfo {
     pub inviter_id: String,
@@ -144,10 +177,13 @@ pub struct DeviceInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SecurityStatus {
-    /// "enabled", "disabled", "incomplete" or "unknown".
-    pub recovery: String,
-    /// "enabled", "disabled", "creating", "downloading"… (key backup).
+    pub recovery: crate::encryption::RecoveryStatus,
+    /// This device's key backup, in the SDK's words: "enabled", "unknown" (not in use here),
+    /// "creating", "enabling", "resuming", "downloading" or "disabling".
     pub backup: String,
+    /// The account has a key backup (whether this device uses it or not). `None`: the server
+    /// couldn't be asked.
+    pub backup_on_server: Option<bool>,
     pub cross_signed: bool,
 }
 
@@ -758,6 +794,32 @@ impl crate::Core {
         Ok(())
     }
 
+    /// Report one person to the server's administrators (Matrix 1.14). A server that can't take
+    /// that gets a report of the chat we know them from (`room_id`, if any) naming them.
+    /// Answers which of the two was used.
+    pub async fn report_user(
+        &self,
+        user_id: &str,
+        room_id: Option<&str>,
+        reason: &str,
+    ) -> Result<Reported> {
+        use matrix_sdk::ruma::api::client::reporting::report_user;
+        let user = OwnedUserId::try_from(user_id).map_err(|_| Error::UnknownUser)?;
+        let request = report_user::v3::Request::new(user.clone(), reason.trim().to_owned());
+        let refused = match self.client()?.send(request).await {
+            Ok(_) => return Ok(Reported::User),
+            Err(e) => e,
+        };
+        match room_id {
+            Some(room) if cannot_report_people(refused.client_api_error_kind()) => {
+                self.report_room(room, &chat_report_reason(&user, reason))
+                    .await?;
+                Ok(Reported::Chat)
+            }
+            _ => Err(refused.into()),
+        }
+    }
+
     // ---- A space's rooms ---------------------------------------------------------------------
 
     /// List `room_id` in `space_id` (and point the room at the space when we may).
@@ -943,19 +1005,29 @@ impl crate::Core {
             Ok(Some(device)) => device.is_cross_signed_by_owner(),
             _ => false,
         };
+        let backup_on_server = if encryption.backups().are_enabled().await {
+            Some(true)
+        } else {
+            encryption.backups().fetch_exists_on_server().await.ok()
+        };
         Ok(SecurityStatus {
-            recovery: format!("{:?}", encryption.recovery().state()).to_lowercase(),
+            recovery: crate::encryption::recovery_status(&client).await,
             backup: format!("{:?}", encryption.backups().state()).to_lowercase(),
+            backup_on_server,
             cross_signed,
         })
     }
 
     /// A new recovery key (set up recovery first if it's off). Shown once to the user.
     pub async fn new_recovery_key(&self) -> Result<String> {
-        let recovery = self.client()?.encryption().recovery();
-        let result = match recovery.state() {
-            matrix_sdk::encryption::recovery::RecoveryState::Disabled => recovery.enable().await,
-            _ => recovery.reset_key().await,
+        use crate::encryption::{RecoveryStatus, recovery_status};
+        let client = self.client()?;
+        let recovery = client.encryption().recovery();
+        let result = match recovery_status(&client).await {
+            RecoveryStatus::Disabled => recovery.enable().await,
+            // A key may exist: never replaced without knowing.
+            RecoveryStatus::Unknown => return Err(Error::Offline),
+            RecoveryStatus::Enabled | RecoveryStatus::Incomplete => recovery.reset_key().await,
         };
         result.map_err(|e| Error::Encryption(e.to_string()))
     }
@@ -1090,5 +1162,18 @@ mod tests {
             Some("@alex:example.org".to_owned())
         );
         assert_eq!(parse_address("hello"), None);
+    }
+
+    #[test]
+    fn reports_about_people() {
+        use matrix_sdk::ruma::{api::error::ErrorKind, user_id};
+        assert!(cannot_report_people(Some(&ErrorKind::Unrecognized)));
+        assert!(cannot_report_people(Some(&ErrorKind::NotFound)));
+        // No connection, or signed out: said as such, not sent as another report.
+        assert!(!cannot_report_people(None));
+        assert!(!cannot_report_people(Some(&ErrorKind::MissingToken)));
+        let zoe = user_id!("@zoe:x").to_owned();
+        assert_eq!(chat_report_reason(&zoe, " spam "), "@zoe:x: spam");
+        assert_eq!(chat_report_reason(&zoe, " "), "@zoe:x");
     }
 }

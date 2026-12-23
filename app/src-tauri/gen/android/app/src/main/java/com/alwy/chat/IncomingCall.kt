@@ -45,7 +45,7 @@ object IncomingCall {
     val event = call.getString("notification_id")
     if (ringing == roomId && shownEvent == event) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val channel = NotificationChannel(CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH)
+      val channel = NotificationChannel(CHANNEL, PushService.label(context, "channel_calls", "Incoming calls"), NotificationManager.IMPORTANCE_HIGH)
       channel.setSound(
         RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
         AudioAttributes.Builder()
@@ -84,7 +84,10 @@ object IncomingCall {
     val notification = NotificationCompat.Builder(context, CHANNEL)
       .setSmallIcon(R.drawable.ic_notification)
       .setContentTitle(name)
-      .setContentText(if (video) "Incoming video call" else "Incoming call")
+      .setContentText(
+        if (video) PushService.label(context, "incoming_video_call", "Incoming video call")
+        else PushService.label(context, "incoming_call", "Incoming call"),
+      )
       .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, open(true, 1)))
       .setCategory(NotificationCompat.CATEGORY_CALL)
       .setPriority(NotificationCompat.PRIORITY_MAX)

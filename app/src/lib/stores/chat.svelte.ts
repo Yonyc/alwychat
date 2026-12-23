@@ -1,3 +1,4 @@
+import { timers } from "./timers.svelte";
 import {
   closeChat,
   markRead,
@@ -16,9 +17,11 @@ import {
 } from "$lib/backend";
 import { applyDiffs } from "./list";
 import { chatList } from "./chatList.svelte";
+import { composers } from "./composer.svelte";
 import { soundboard } from "./soundboard.svelte";
 import { peek, remember } from "$lib/cache";
 import { eventMediaUrl } from "$lib/media";
+import { played } from "$lib/playback.svelte";
 
 /** Older messages are fetched until at least this many entries are loaded. */
 const MIN_ENTRIES = 30;
@@ -31,12 +34,26 @@ const SNAPSHOT_ROOMS = 24;
 const READY_TOP = 8;
 const SNAPSHOT_KEY = "alwychat.snapshots";
 
+/** `entries` of a chat without what has disappeared from it, quotes and thread previews included. */
+function readable(roomId: string, entries: TimelineEntry[]): TimelineEntry[] {
+  if (!timers.rooms[roomId]) return entries;
+  const gone = (at?: number | null) => timers.gone(roomId, at);
+  return entries
+    .filter((e) => e.type !== "message" || !gone(e.timestamp))
+    .map((e) => {
+      if (e.type !== "message") return e;
+      const quote = e.reply_to && gone(e.reply_to.timestamp) ? { ...e.reply_to, text: null } : e.reply_to;
+      const thread = e.thread && gone(e.thread.latest_timestamp) ? { ...e.thread, latest_text: null } : e.thread;
+      return quote === e.reply_to && thread === e.thread ? e : { ...e, reply_to: quote, thread };
+    });
+}
+
 function loadSnapshots(): Map<string, TimelineEntry[]> {
   try {
     const raw = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) ?? "[]");
     const snaps = new Map<string, TimelineEntry[]>(Array.isArray(raw) ? raw : []);
     // A "new messages" line from the last run would be in the wrong place by now.
-    for (const [id, entries] of snaps) snaps.set(id, entries.filter((e) => e.type !== "read_marker"));
+    for (const [id, entries] of snaps) snaps.set(id, readable(id, entries.filter((e) => e.type !== "read_marker")));
     return snaps;
   } catch {
     return new Map();
@@ -82,6 +99,13 @@ class Chat {
   /** Bumped once the core holds this chat as its open one: commands on it (read receipts…)
    *  can fail before that, as its first messages may reach the page earlier. */
   opened = $state(0);
+  /** The core is still opening this chat: sending waits for it (`settled`). */
+  opening = $state(false);
+  #settled: Promise<unknown> = Promise.resolve();
+  /** The live messages are here (not just the ones kept from last time). */
+  live = $state(false);
+  /** What failed (`error`), to try again. */
+  #failed: (() => Promise<void>) | null = null;
   #saveTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Keep what this chat shows now for its next opening. */
@@ -103,20 +127,21 @@ class Chat {
   #saveSnapshots(now = false) {
     const snaps = (this.#snapshots ??= loadSnapshots());
     while (snaps.size > SNAPSHOT_ROOMS) snaps.delete(snaps.keys().next().value!);
-    clearTimeout(this.#saveTimer);
     const write = () => {
       this.#unsaved = false;
       try {
-        localStorage.setItem(SNAPSHOT_KEY, JSON.stringify([...snaps]));
+        localStorage.setItem(SNAPSHOT_KEY, JSON.stringify([...snaps].map(([id, entries]) => [id, readable(id, entries)])));
       } catch {
         // Full storage: the in-memory copy still works for this run.
       }
     };
-    // Written when the app is idle, not while the next chat opens (at once when hidden:
-    // timers stop in the background).
+    // It's one big text (over a megabyte): written at most every 20 s, not at every message, and
+    // not while the next chat opens (at once when hidden: timers stop in the background).
+    if (now) return clearTimeout(this.#saveTimer), write();
+    if (this.#unsaved) return;
     this.#unsaved = true;
-    if (now) write();
-    else this.#saveTimer = setTimeout(write, 1500);
+    clearTimeout(this.#saveTimer);
+    this.#saveTimer = setTimeout(write, 20_000);
   }
   #unsaved = false;
 
@@ -131,6 +156,8 @@ class Chat {
 
   /** Follow the chat list: `rooms` is every chat, `top` the first ones on screen. */
   watch(rooms: RoomSummary[], top: string[]) {
+    // Last run's, once: what disappeared while the app was closed leaves the storage now.
+    if (!this.#snapshots) (this.#snapshots = loadSnapshots()), Object.keys(timers.rooms).length && this.#saveSnapshots();
     for (const r of rooms) {
       const mark = `${r.latest?.timestamp ?? 0}|${r.latest?.text ?? ""}|${r.unread_messages}`;
       const before = this.#seen.get(r.id);
@@ -222,6 +249,8 @@ class Chat {
 
   /** Signed out: nothing of the account's chats stays on the device. */
   forget() {
+    composers.forget();
+    played.forget();
     clearTimeout(this.#saveTimer);
     this.#unsaved = false;
     this.#snapshots = new Map();
@@ -241,7 +270,8 @@ class Chat {
   /** Save the open chat's look now (the app is going to the background). */
   persist() {
     this.#keepSnapshot(true);
-    if (this.#unsaved) this.#saveSnapshots(true);
+    // Also with nothing new: something in there may have disappeared since.
+    if (this.#unsaved || Object.keys(timers.rooms).length) this.#saveSnapshots(true);
   }
   /** Pinned messages (newest pin first). */
   pins = $state<Pins>({ messages: [], can_pin: false });
@@ -289,6 +319,19 @@ class Chat {
     if (this.roomId && this.focused) await this.#load(this.roomId, null);
   }
 
+  /** Resolves once the core has answered about the chat being opened now (or failed to). */
+  settled() {
+    return this.#settled;
+  }
+
+  /** After `error`: the same request again. */
+  retry() {
+    const again = this.#failed;
+    this.#failed = null;
+    this.error = null;
+    void again?.();
+  }
+
   async #load(roomId: string, focus: string | null, again = false) {
     const generation = ++this.#generation;
     const current = () => this.#generation === generation;
@@ -323,8 +366,12 @@ class Chat {
     let firstBatch = () => {};
     const arrived = new Promise<void>((resolve) => (firstBatch = resolve));
     this.#live = false;
+    this.live = false;
     this.atStart = false;
     this.error = null;
+    // A page still loading for the chat before this one doesn't hold this one up.
+    this.loadingOlder = this.loadingNewer = false;
+    this.olderFailed = false;
     if (!sameRoom) {
       this.typing = [];
       // Last known look right away (also after a restart), so the chat doesn't flash the
@@ -333,7 +380,7 @@ class Chat {
       this.pins = { messages: [], can_pin: false };
     }
     try {
-      await openChat(
+      const opened = openChat(
         roomId,
         (diffs) => {
           // Late batches from the previous timeline are dropped.
@@ -341,6 +388,7 @@ class Chat {
           // Diffs apply to the live list, never to the snapshot shown meanwhile.
           live = live ? live.slice() : [];
           this.#live = true;
+          this.live = true;
           firstBatch();
           applyDiffs(live, diffs);
           const shown = withoutEchoes(live);
@@ -362,13 +410,18 @@ class Chat {
         },
         focus,
       );
+      this.opening = true;
+      this.#settled = opened.catch(() => {});
+      await opened.finally(() => current() && (this.opening = false));
       if (current()) this.opened++;
       if (!focus) await Promise.race([arrived, new Promise((r) => setTimeout(r, 8000))]);
       while (current() && !focus && !this.atStart && ((live as TimelineEntry[] | null)?.length ?? 0) < MIN_ENTRIES) {
         if (!(await this.older())) break;
       }
     } catch (e) {
-      if (current()) this.error = String(e);
+      if (!current()) return;
+      this.error = String(e);
+      this.#failed = () => this.#load(roomId, focus, true);
     }
   }
 
@@ -382,9 +435,12 @@ class Chat {
       const atEnd = await loadNewer(roomId);
       if (this.#generation === generation) this.atEnd = atEnd;
     } catch (e) {
-      if (this.#generation === generation) this.error = String(e);
+      if (this.#generation === generation) {
+        this.error = String(e);
+        this.#failed = () => this.newer();
+      }
     } finally {
-      this.loadingNewer = false;
+      if (this.#generation === generation) this.loadingNewer = false;
     }
   }
 
@@ -396,25 +452,29 @@ class Chat {
     const roomId = this.roomId;
     // Older messages come from the live timeline, not the snapshot shown before it.
     if (!roomId || this.atStart || this.loadingOlder || !this.#live) return false;
+    // Opening another chat (or this one again) meanwhile: this answer is no longer for it.
+    const generation = this.#generation;
+    const current = () => this.#generation === generation;
     this.loadingOlder = true;
     this.olderFailed = false;
     try {
       // A network hiccup shouldn't stop the history: a few quiet retries first.
       for (const wait of [0, 2000, 5000, 10000]) {
         if (wait) await new Promise((r) => setTimeout(r, wait));
-        if (this.roomId !== roomId) return false;
+        if (!current()) return false;
         try {
           const atStart = await loadOlder(roomId);
-          if (this.roomId === roomId) this.atStart = atStart;
+          if (!current()) return false;
+          this.atStart = atStart;
           return true;
         } catch (e) {
           console.warn("older messages", e);
         }
       }
-      if (this.roomId === roomId) this.olderFailed = true;
+      if (current()) this.olderFailed = true;
       return false;
     } finally {
-      this.loadingOlder = false;
+      if (current()) this.loadingOlder = false;
     }
   }
 

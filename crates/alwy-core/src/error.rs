@@ -1,14 +1,17 @@
 use serde::Serialize;
 
+/// What went wrong, in words a person can read: no names of our modules in front. The UI puts the
+/// fixed texts in its own language by recognising them (`app/src/lib/errors.ts`): change one
+/// here and there together.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("could not reach homeserver: {0}")]
+    #[error("couldn't reach the server: {0}")]
     Client(#[from] matrix_sdk::ClientBuildError),
     #[error(transparent)]
     Http(#[from] matrix_sdk::HttpError),
     #[error(transparent)]
     Matrix(#[from] matrix_sdk::Error),
-    #[error("OAuth: {0}")]
+    #[error("{0}")]
     OAuth(String),
     #[error("this server doesn't support browser sign-in")]
     OAuthUnsupported,
@@ -20,7 +23,7 @@ pub enum Error {
     LoginTimedOut,
     #[error("sign-in was cancelled")]
     LoginCancelled,
-    #[error("sync: {0}")]
+    #[error("{0}")]
     Sync(String),
     #[error("invalid media URI: {0}")]
     InvalidMedia(String),
@@ -30,37 +33,45 @@ pub enum Error {
     UnknownEvent,
     #[error("this person isn't in the chat")]
     UnknownUser,
-    #[error("call: {0}")]
+    #[error("{0}")]
     Call(String),
-    #[error("download: {0}")]
+    #[error("couldn't download it: {0}")]
     Download(String),
-    #[error("push: {0}")]
+    #[error("{0}")]
     Push(String),
-    #[error("poll: {0}")]
+    #[error("{0}")]
     Poll(String),
-    #[error("app lock: {0}")]
+    #[error("{0}")]
     AppLock(String),
-    #[error("system keychain: {0}")]
+    #[error("the system keychain didn't answer: {0}")]
     Keychain(String),
-    #[error("search: {0}")]
+    #[error("{0}")]
     Search(String),
     #[error("this chat isn't open")]
     ChatNotOpen,
-    #[error("timeline: {0}")]
+    #[error("{0}")]
     Timeline(String),
-    #[error("encryption: {0}")]
+    #[error("{0}")]
     Encryption(String),
+    #[error("this isn't the right recovery key")]
+    WrongRecoveryKey,
+    #[error("this account has no recovery key")]
+    NoRecoveryKey,
     #[error("no verification in progress")]
     NoVerification,
     #[error("couldn't send the file: {0}")]
     Upload(String),
+    #[error("too big for your server: {} (its limit is {})", crate::upload::megabytes(*size), crate::upload::megabytes(*max))]
+    TooLarge { size: u64, max: u64 },
+    #[error("view-once photos and videos can't be saved or forwarded")]
+    ViewOnce,
     #[error("not logged in")]
     NotLoggedIn,
     #[error("no connection")]
     Offline,
-    #[error("local storage: {0}")]
+    #[error("couldn't use this device's storage: {0}")]
     Io(#[from] std::io::Error),
-    #[error("corrupted session file: {0}")]
+    #[error("unexpected data: {0}")]
     Json(#[from] serde_json::Error),
 }
 
@@ -70,5 +81,28 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    /// The UI recognises these (`app/src/lib/errors.ts`).
+    #[test]
+    fn texts_the_ui_translates() {
+        for (error, text) in [
+            (Error::WrongRecoveryKey, "this isn't the right recovery key"),
+            (Error::NoRecoveryKey, "this account has no recovery key"),
+            (
+                Error::ViewOnce,
+                "view-once photos and videos can't be saved or forwarded",
+            ),
+            (Error::Offline, "no connection"),
+            (Error::NotLoggedIn, "not logged in"),
+            (Error::Call("not in a call".into()), "not in a call"),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 }

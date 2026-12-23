@@ -1,7 +1,8 @@
 //! iPhone: saving photos and videos straight into the Photos library, like Messenger (the app's
 //! sandbox can't write there itself). Asks iOS's "Add to Photos" permission the first time
 //! (`NSPhotoLibraryAddUsageDescription` in the app's Info.ios.plist). Also the iPhone side of
-//! "Share" → AlwyChat (`take_share`, `donate_chat`; the extension is app/src-tauri/ios-share).
+//! "Share" → AlwyChat (`take_share`, `donate_chat`; the extension is app/src-tauri/ios-share),
+//! and which way the phone may turn (`viewer_rotation`), the status bar's text (`set_bars`).
 //! Other systems: no-op.
 
 use tauri::{
@@ -158,6 +159,39 @@ pub async fn donate_chat<R: Runtime>(
                 avatar,
             },
         )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// iPhones stay upright, except while `on` (a photo, a video or a call fills the screen).
+#[cfg(target_os = "ios")]
+pub async fn viewer_rotation<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    on: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+    #[derive(serde::Serialize)]
+    struct Args {
+        on: bool,
+    }
+    app.state::<Handle<R>>()
+        .0
+        .run_mobile_plugin_async::<()>("viewerRotation", Args { on })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The status bar's text: dark when `light` (a light screen under it), else light.
+#[cfg(target_os = "ios")]
+pub async fn set_bars<R: Runtime>(app: &tauri::AppHandle<R>, light: bool) -> Result<(), String> {
+    use tauri::Manager;
+    #[derive(serde::Serialize)]
+    struct Args {
+        light: bool,
+    }
+    app.state::<Handle<R>>()
+        .0
+        .run_mobile_plugin_async::<()>("setBars", Args { light })
         .await
         .map_err(|e| e.to_string())
 }

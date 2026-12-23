@@ -2,6 +2,7 @@
   // Ring someone into the call we're in (voice channel, group call), from the call view: only
   // their devices ring. Lists the chat's members who aren't in the call.
   import { tr, trn } from "$lib/i18n/index.svelte";
+  import { fold } from "$lib/fold";
   import { onBack } from "$lib/back.svelte";
   import { fly } from "svelte/transition";
   import X from "@lucide/svelte/icons/x";
@@ -23,8 +24,6 @@
     const id = requestAnimationFrame(() => el.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(id);
   });
-  /** Lower case without accents: "éloïse" finds "Eloise". */
-  const fold = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
   const inCall = $derived(new Set(call.tiles.map((t) => t.userId)));
   const ringable = $derived(
     call.people.filter((m) => !m.is_me && !inCall.has(m.user_id)).sort((a, b) => a.name.localeCompare(b.name)),
@@ -201,7 +200,8 @@
     padding: 7px 12px;
     border: none;
     border-radius: 999px;
-    background: #31d158;
+    /* Deeper than the app's green: white text on it. */
+    background: #15803d;
     color: white;
     font: inherit;
     font-size: 0.9rem;

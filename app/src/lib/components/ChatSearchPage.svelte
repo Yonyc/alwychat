@@ -3,15 +3,26 @@
   import { onMount } from "svelte";
   import Search from "@lucide/svelte/icons/search";
   import type { KindFilter } from "$lib/backend";
-  import { MessageSearch } from "$lib/stores/search.svelte";
+  import type { MessageSearch } from "$lib/stores/search.svelte";
   import Page from "./Page.svelte";
   import SearchResults from "./SearchResults.svelte";
 
-  let { roomId, onPick, onClose }: { roomId: string; onPick: (eventId: string) => void; onClose: () => void } =
-    $props();
-
-  // svelte-ignore state_referenced_locally
-  const search = new MessageSearch(roomId);
+  let {
+    search,
+    top = 0,
+    onPick,
+    onAllMedia,
+    onClose,
+  }: {
+    /** Kept by the chat, so its results are still there after opening one of them. */
+    search: MessageSearch;
+    /** Where the list was scrolled to. */
+    top?: number;
+    onPick: (eventId: string, top: number) => void;
+    /** Browse the chat's photos, files and links instead. */
+    onAllMedia: () => void;
+    onClose: () => void;
+  } = $props();
   let input = $state<HTMLInputElement>();
 
   const KINDS: { id: KindFilter | null; label: string }[] = [
@@ -23,7 +34,10 @@
 
   onMount(() => {
     search.start();
-    input?.focus();
+    const list = input?.closest(".body");
+    // Back to the results: where they were, without the keyboard over them.
+    if (search.hits.length && list) requestAnimationFrame(() => (list.scrollTop = top));
+    else input?.focus();
     return () => search.stop();
   });
 </script>
@@ -50,9 +64,12 @@
     <p class="note error">{search.error}</p>
   {:else if !search.active}
     <p class="note">{tr("Type at least 2 letters. Accents and capitals don't matter, and the end of a word can be left out.")}</p>
+    {#if search.kind}
+      <button class="m-btn plain all" onclick={onAllMedia}>{tr("See all photos, files and links")}</button>
+    {/if}
   {:else if search.hits.length}
-    <SearchResults hits={search.hits} showChat={false} onPick={(h) => onPick(h.event_id)} onMore={() => search.more()} />
-  {:else if !search.loading}
+    <SearchResults hits={search.hits} showChat={false} onPick={(h) => onPick(h.event_id, input?.closest(".body")?.scrollTop ?? 0)} onMore={() => search.more()} />
+  {:else if !search.loading && search.status?.chat_done !== false}
     <p class="note">{tr("No messages found.")}</p>
   {/if}
   {#if search.status?.chat_done === false}
@@ -95,13 +112,17 @@
   }
   .chips button.active {
     border-color: transparent;
-    background: var(--accent);
+    background: var(--accent-deep);
     color: white;
   }
   .note {
     padding: 16px 8px;
     color: var(--muted);
     text-align: center;
+  }
+  .all {
+    display: flex;
+    margin: 0 auto;
   }
   .note.small {
     padding-top: 0;

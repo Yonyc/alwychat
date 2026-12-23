@@ -5,6 +5,7 @@
   // sent as WAV), remove one of its sounds or take a built-in one off (long-press /
   // right-click), and bring taken-off ones back.
   import { tr, trn } from "$lib/i18n/index.svelte";
+  import { decimal } from "$lib/format";
   import { onBack } from "$lib/back.svelte";
   import { onMount } from "svelte";
   import { fly } from "svelte/transition";
@@ -13,7 +14,10 @@
   import Play from "@lucide/svelte/icons/play";
   import SoundVolume from "./SoundVolume.svelte";
   import SoundTile from "./SoundTile.svelte";
-  import { isAndroid, type Sound } from "$lib/backend";
+  import { isAndroid, touchKeyboard, type Sound } from "$lib/backend";
+  import { friendlyError } from "$lib/errors";
+  import { firstEmoji } from "$lib/firstEmoji";
+  import { confirm } from "$lib/stores/confirm.svelte";
   import { call } from "$lib/stores/call.svelte";
   import { builtinSounds, MAX_SECONDS, soundboard, type AnySound } from "$lib/stores/soundboard.svelte";
   import { REACTION_SOUND_IDS } from "$lib/soundboard/reactions";
@@ -21,15 +25,11 @@
 
   let { roomId, onClose }: { roomId: string; onClose: () => void } = $props();
 
-  let adding = $state(false);
-  let name = $state("");
-  let emoji = $state("");
-  let picked = $state<AudioBuffer | null>(null);
-  let trimmed = $state(false);
+  /** The form for a new sound, while open. */
+  const draft = $derived(soundboard.draft);
+  let nameField = $state<HTMLInputElement>();
   let busy = $state(false);
   let error = $state<string | null>(null);
-  /** Asking before removing a chat sound or taking a built-in one off. */
-  let removing = $state<{ kind: "room"; sound: Sound } | { kind: "builtin"; sound: BuiltinSound } | null>(null);
   let fileInput = $state<HTMLInputElement>();
 
   // Built-ins a reaction plays (🎉 ta-da, 👏 applause…) are in the reactions panel only.
@@ -37,22 +37,28 @@
   const shown = $derived(offered.filter((s) => !soundboard.hidden.includes(s.id)));
   const takenOff = $derived(offered.filter((s) => soundboard.hidden.includes(s.id)).length);
 
-  $effect(() => onBack(() => (removing ? (removing = null) : adding ? (adding = false) : onClose())));
+  $effect(() => onBack(() => (soundboard.draft ? (soundboard.draft = null) : onClose())));
   onMount(() => void soundboard.load(roomId));
 
   function play(s: AnySound) {
     error = null;
-    soundboard.play(s).catch((e) => (error = String(e)));
+    soundboard.play(s).catch((e) => (error = friendlyError(e)));
   }
 
   async function usePicked(file: Blob | null, fileName = "") {
-    if (!file) return;
+    const form = soundboard.draft;
+    if (!file || !form) return;
     error = null;
     try {
       const buffer = await soundboard.decodeFile(file);
-      picked = buffer;
-      trimmed = buffer.duration >= MAX_SECONDS - 0.01;
-      if (!name) name = fileName.replace(/\.[^.]+$/, "").slice(0, 32);
+      form.picked = buffer;
+      form.trimmed = buffer.duration >= MAX_SECONDS - 0.01;
+      // Named after the file, unless a name was typed.
+      if (!form.name || form.autoName) {
+        form.name = fileName.replace(/\.[^.]+$/, "").slice(0, 32);
+        form.autoName = true;
+      }
+      if (!form.name) nameField?.focus();
     } catch {
       error = tr("That file isn't a sound this app can read");
     }
@@ -61,15 +67,17 @@
   async function choose() {
     if (isAndroid) {
       try {
-        await usePicked(await soundboard.pickAndroid());
+        const picked = await soundboard.pickAndroid();
+        await usePicked(picked?.file ?? null, picked?.name);
       } catch (e) {
-        error = String(e);
+        error = friendlyError(e);
       }
     } else fileInput?.click();
   }
 
   /** Hear it ourselves before adding it. */
   function preview() {
+    const picked = draft?.picked;
     if (!picked) return;
     const ctx = new AudioContext();
     const source = ctx.createBufferSource();
@@ -80,31 +88,35 @@
   }
 
   async function save() {
-    if (!picked || !name.trim()) return;
+    const form = soundboard.draft;
+    if (!form?.picked || !form.name.trim()) return;
     busy = true;
     error = null;
     try {
-      await soundboard.add(roomId, picked, name, emoji || null);
-      adding = false;
-      picked = null;
-      name = "";
-      emoji = "";
+      await soundboard.add(roomId, form.picked, form.name, form.emoji || null);
+      soundboard.draft = null;
     } catch (e) {
-      error = tr("Couldn't add the sound: {e}", { e: String(e) });
+      error = tr("Couldn't add the sound: {e}", { e: friendlyError(e) });
     } finally {
       busy = false;
     }
   }
 
-  async function confirmRemove() {
-    const what = removing;
-    removing = null;
-    if (!what) return;
+  /** Remove a chat sound, or take a built-in one off this chat's soundboard. */
+  async function remove(what: { kind: "room"; sound: Sound } | { kind: "builtin"; sound: BuiltinSound }) {
+    const room = what.kind === "room";
+    const sure = await confirm.ask({
+      title: room ? tr("Remove “{name}”?", { name: what.sound.name }) : tr("Remove “{name}”?", { name: what.sound.name() }),
+      text: room ? tr("It goes away for everyone in this chat.") : tr("It leaves this chat's soundboard, for everyone. You can bring it back later."),
+      action: tr("Remove"),
+      danger: room,
+    });
+    if (sure !== true) return;
     try {
       if (what.kind === "room") await soundboard.remove(roomId, what.sound.id);
       else await soundboard.setHidden(roomId, [...soundboard.hidden, what.sound.id]);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 
@@ -112,7 +124,7 @@
     try {
       await soundboard.setHidden(roomId, []);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 </script>
@@ -127,24 +139,29 @@
   {#if call.deafened}<p class="note">{tr("Undeafen to play sounds")}</p>{/if}
   {#if error}<p class="error">{error}</p>{/if}
 
-  {#if adding}
+  {#if draft}
     <div class="add">
-      <button class="pick" onclick={choose}>{picked ? tr("Choose another file") : tr("Choose an audio file")}</button>
-      <input bind:this={fileInput} type="file" accept="audio/*" hidden onchange={(e) => usePicked(e.currentTarget.files?.[0] ?? null, e.currentTarget.files?.[0]?.name)} />
-      {#if picked}
+      <button class="pick" onclick={choose}>{draft.picked ? tr("Choose another file") : tr("Choose an audio file")}</button>
+      <input bind:this={fileInput} type="file" accept="audio/*" hidden onchange={(e) => {
+          const file = e.currentTarget.files?.[0] ?? null;
+          // The same file can be picked again.
+          e.currentTarget.value = "";
+          void usePicked(file, file?.name);
+        }} />
+      {#if draft.picked}
         <p class="meta">
           <button class="icon small" onclick={preview} aria-label={tr("Listen")}><Play size={16} /></button>
-          {tr("{s} s", { s: picked.duration.toFixed(1) })}
-          {#if trimmed}· {tr("trimmed to the first {n} seconds", { n: MAX_SECONDS })}{/if}
+          {tr("{s} s", { s: decimal(draft.picked.duration) })}
+          {#if draft.trimmed}· {tr("trimmed to the first {n} seconds", { n: MAX_SECONDS })}{/if}
         </p>
       {/if}
       <div class="fields">
-        <input class="emoji" bind:value={emoji} maxlength="8" placeholder="🎺" aria-label={tr("Emoji")} />
-        <input bind:value={name} maxlength="32" placeholder={tr("Name")} aria-label={tr("Name")} />
+        <input class="emoji" bind:value={draft.emoji} oninput={() => (draft.emoji = firstEmoji(draft.emoji) ?? "")} maxlength="16" placeholder="🔊" aria-label={tr("Emoji")} />
+        <input bind:this={nameField} bind:value={draft.name} oninput={() => (draft.autoName = false)} maxlength="32" placeholder={tr("Name")} aria-label={tr("Name")} />
       </div>
       <div class="actions">
-        <button class="text" onclick={() => ((adding = false), (picked = null))}>{tr("Cancel")}</button>
-        <button class="text accent" disabled={!picked || !name.trim() || busy} onclick={save}>{busy ? tr("Adding…") : tr("Add")}</button>
+        <button class="text" onclick={() => (soundboard.draft = null)}>{tr("Cancel")}</button>
+        <button class="text accent" disabled={!draft.picked || !draft.name.trim() || busy} onclick={save}>{busy ? tr("Adding…") : tr("Add")}</button>
       </div>
     </div>
   {:else}
@@ -157,7 +174,7 @@
           playing={soundboard.playing === soundboard.key(s)}
           disabled={call.deafened}
           onclick={() => play(s)}
-          onHold={soundboard.canEdit ? () => (removing = { kind: "builtin", sound }) : undefined}
+          onHold={soundboard.canEdit ? () => remove({ kind: "builtin", sound }) : undefined}
         />
       {/each}
       {#each soundboard.sounds as sound (sound.id)}
@@ -168,35 +185,21 @@
           playing={soundboard.playing === soundboard.key(s)}
           disabled={call.deafened}
           onclick={() => play(s)}
-          onHold={soundboard.canEdit ? () => (removing = { kind: "room", sound }) : undefined}
+          onHold={soundboard.canEdit ? () => remove({ kind: "room", sound }) : undefined}
         />
       {/each}
       {#if soundboard.canEdit}
-        <SoundTile add label={tr("Add a sound")} onclick={() => ((adding = true), (error = null))}>
+        <SoundTile add label={tr("Add a sound")} onclick={() => ((soundboard.draft = { name: "", autoName: true, emoji: "", picked: null, trimmed: false }), (error = null))}>
           {#snippet icon()}<Plus size={22} />{/snippet}
         </SoundTile>
       {/if}
     </div>
     {#if soundboard.canEdit}
       <p class="hint">
-        {tr("Hold or right-click a sound to remove it.")}
+        {touchKeyboard ? tr("Hold a sound to remove it.") : tr("Right-click a sound to remove it.")}
         {#if takenOff}<button class="link" onclick={bringBack}>{trn(takenOff, "Bring back {n} removed sound", "Bring back {n} removed sounds")}</button>{/if}
       </p>
     {/if}
-  {/if}
-
-  {#if removing}
-    <div class="confirm">
-      <p>
-        {removing.kind === "room"
-          ? tr("Remove “{name}” for everyone in this chat?", { name: removing.sound.name })
-          : tr("Take “{name}” off this chat's soundboard? You can bring it back later.", { name: removing.sound.name() })}
-      </p>
-      <div class="actions">
-        <button class="text" onclick={() => (removing = null)}>{tr("Cancel")}</button>
-        <button class="text danger" onclick={confirmRemove}>{tr("Remove")}</button>
-      </div>
-    </div>
   {/if}
 </div>
 
@@ -273,10 +276,6 @@
     background: var(--accent);
     color: #fff;
   }
-  .text.danger {
-    background: var(--danger);
-    color: #fff;
-  }
   .text:disabled {
     opacity: 0.5;
   }
@@ -303,15 +302,6 @@
     justify-content: flex-end;
     gap: 8px;
   }
-  .confirm {
-    margin-top: 12px;
-    padding: 12px;
-    border-radius: 12px;
-    background: var(--surface-hover);
-  }
-  .confirm p {
-    margin: 0 0 10px;
-  }
   .hint {
     margin: 10px 2px 0;
     font-size: 0.78rem;
@@ -322,7 +312,7 @@
     padding: 0;
     border: none;
     background: none;
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent-a) 60%, var(--text));
     font: inherit;
     cursor: pointer;
   }

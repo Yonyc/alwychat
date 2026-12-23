@@ -4,6 +4,9 @@
   import { untrack } from "svelte";
   import { isWeb, newRecoveryKey } from "$lib/backend";
   import { encryption } from "$lib/stores/encryption.svelte";
+  import { friendlyError } from "$lib/errors";
+  import { focusTrap } from "$lib/focusTrap";
+  import { onBack } from "$lib/back.svelte";
   import Copy from "@lucide/svelte/icons/copy";
   import Check from "@lucide/svelte/icons/check";
   import Download from "@lucide/svelte/icons/download";
@@ -20,6 +23,9 @@
   // Decided when the screen opens (making the key changes the account's status under us).
   const replacing = untrack(() => replacingProp);
 
+  /** A key was made last time and never checked: it's about to be replaced. */
+  const again = untrack(() => encryption.recoveryUnfinished);
+
   type Step = "intro" | "key" | "check" | "done";
   let step = $state<Step>("intro");
   let key = $state<string | null>(null);
@@ -35,8 +41,12 @@
   const bare = (text: string) => text.replace(/\s+/g, "");
   const matches = $derived(!!key && bare(answer) === bare(key));
 
+  /** Making it failed: people mustn't be locked out of their chats by a server fault. */
+  let failed = $state(false);
+
   async function make() {
     busy = true;
+    failed = false;
     error = null;
     try {
       // From here until the key is typed back, the screen comes back even after a restart.
@@ -44,7 +54,8 @@
       key = await newRecoveryKey();
       step = "key";
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
+      failed = true;
     } finally {
       busy = false;
     }
@@ -90,10 +101,17 @@
     }
   }
 
-  const close = () => (encryption.recoveryOpen = false);
+  const close = () => (failed && step === "intro" ? encryption.postponeRecovery() : void (encryption.recoveryOpen = false));
+
+  // Back gesture and Escape, where there's a way back (not on the screen that can't be skipped).
+  const backTo = $derived(step === "check" ? "key" : step === "done" || (step === "intro" && replacing && !busy) ? "close" : null);
+  $effect(() => {
+    const to = backTo;
+    if (to) return onBack(() => (to === "key" ? (step = "key") : close()));
+  });
 </script>
 
-<div class="screen" transition:fade={{ duration: 150 }} role="dialog" aria-modal="true" aria-labelledby="recovery-title">
+<div class="screen" transition:fade={{ duration: 150 }} role="dialog" aria-modal="true" aria-labelledby="recovery-title" use:focusTrap>
   <div class="box">
     {#if step === "intro"}
       <span class="badge"><KeyRound size={30} /></span>
@@ -105,12 +123,16 @@
         <ShieldAlert size={20} />
         <span>{tr("Nobody can give it back to you: not us, not the server.")}</span>
       </div>
-      {#if replacing}<p class="small">{tr("Your current key will stop working.")}</p>{/if}
+      {#if again}<p class="small">{tr("You didn't finish last time. If you wrote a key down, throw it away: a new one will be made.")}</p>
+      {:else if replacing}<p class="small">{tr("Your current key will stop working.")}</p>{/if}
       <button class="m-btn wide" disabled={busy} onclick={make}>{busy ? tr("Working…") : tr("Create my recovery key")}</button>
-      {#if replacing}<button class="m-btn plain wide" onclick={close}>{tr("Cancel")}</button>{/if}
+      {#if failed}
+        <p class="m-error" role="alert">{error}</p>
+        <button class="m-btn plain wide" onclick={close}>{tr("Continue for now, ask me again next time")}</button>
+      {:else if replacing}<button class="m-btn plain wide" onclick={close}>{tr("Cancel")}</button>{/if}
     {:else if step === "key"}
       <h2 id="recovery-title">{tr("Save this key now")}</h2>
-      <p class="lead">{tr("In a password manager, or as a file somewhere safe. You'll be asked for it next.")}</p>
+      <p class="lead">{isWeb ? tr("In a password manager, or as a file somewhere safe. You'll be asked for it next.") : tr("In a password manager, or written on paper and kept somewhere safe. You'll be asked for it next.")}</p>
       <div class="key">
         {#each groups as g, i (i)}<span>{g}</span>{/each}
       </div>
@@ -122,7 +144,8 @@
           <button class="m-btn plain" onclick={download}><Download size={16} /> {tr("Save as file")}</button>
         {/if}
       </div>
-      <p class="small">{tr("Don't keep it only in this browser or on this phone: if you lose it, you lose the key too.")}</p>
+      <p class="small">{tr("Don't keep it only on this device: if you lose it, you lose the key too.")}
+        {#if copied}{tr("The copied key is cleared when you continue: paste it somewhere first.")}{/if}</p>
       <button class="m-btn wide" onclick={toCheck}>
         {saved ? tr("I've saved it") : tr("I've written it down")}
       </button>
@@ -154,7 +177,7 @@
       <p class="lead">{tr("If you ever lose your devices, sign in and enter this key to get your messages back.")}</p>
       <button class="m-btn wide" onclick={close}>{tr("Done")}</button>
     {/if}
-    {#if error}<p class="m-error">{error}</p>{/if}
+    {#if error && step !== "intro"}<p class="m-error" role="alert">{error}</p>{/if}
   </div>
 </div>
 

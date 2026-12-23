@@ -110,6 +110,10 @@ pub struct Folder {
     pub hide_muted: bool,
 }
 
+/// Pauses before asking for a space's contents again after a failure (doubling).
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn child(room: SpaceRoom) -> SpaceChild {
     SpaceChild {
         id: room.room_id.to_string(),
@@ -162,10 +166,14 @@ impl crate::Core {
 
     /// The children of one space (joined or not), loaded page by page; `sink` gets the whole
     /// list on each change. Replaces the previously opened space.
+    ///
+    /// Without an answer from the server, the list isn't sent (it isn't empty, it's unknown) and
+    /// the loading goes on by itself; `on_error` gets the reason, then `None` once it worked.
     pub async fn open_space(
         &self,
         space_id: &str,
         sink: impl Fn(Vec<SpaceChild>) + Send + Sync + 'static,
+        on_error: impl Fn(Option<Error>) + Send + Sync + 'static,
     ) -> Result<()> {
         let service = self.space_service().await?;
         let space_id = OwnedRoomId::try_from(space_id).map_err(|_| Error::UnknownRoom)?;
@@ -203,10 +211,17 @@ impl crate::Core {
             let paginate = async {
                 let mut first = true;
                 loop {
+                    let mut pause = RETRY_FIRST;
                     loop {
                         if let Err(e) = feed.paginate().await {
                             warn!("space hierarchy: {e}");
-                            break;
+                            on_error(Some(match crate::offline::online() {
+                                true => Error::Sync(e.to_string()),
+                                false => Error::Offline,
+                            }));
+                            crate::offline::wait_for_connection(pause).await;
+                            pause = (pause * 2).min(RETRY_MAX);
+                            continue;
                         }
                         if matches!(
                             feed.pagination_state(),
@@ -217,9 +232,11 @@ impl crate::Core {
                             break;
                         }
                     }
+                    on_error(None);
                     // The server answered: say so even when nothing changed (an empty space),
-                    // so the UI stops showing "Loading…".
-                    if first {
+                    // so the UI stops showing "Loading…". Also after a reload that found nothing
+                    // (its last chat was removed).
+                    if first || reloading.swap(false, Ordering::Relaxed) {
                         first = false;
                         done_sink(feed.rooms().await.into_iter().map(child).collect());
                     }

@@ -5,8 +5,15 @@
   import Bug from "@lucide/svelte/icons/bug";
   import { emojiStyle } from "$lib/stores/emojiStyle.svelte";
   import ReportPage from "./ReportPage.svelte";
-  import { LANGUAGES, chooseLanguage, languageChoice, languageName, locale, tr } from "$lib/i18n/index.svelte";
-  import { onMount, untrack } from "svelte";
+  import { LANGUAGES, chooseLanguage, languageChoice, languageName, locale, tr, trc } from "$lib/i18n/index.svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { friendlyError } from "$lib/errors";
+  import { signOutWarning } from "$lib/signOut";
+  import { confirm } from "$lib/stores/confirm.svelte";
+  import { contextMenu } from "$lib/stores/menu.svelte";
+  import { call } from "$lib/stores/call.svelte";
+  import { reopenSettings } from "$lib/reopen";
+  import Pencil from "@lucide/svelte/icons/pencil";
   import { MediaQuery } from "svelte/reactivity";
   import { profiles, ourZone } from "$lib/stores/profiles.svelte";
   import { isAndroid, touchKeyboard, setStatus, setTimeZone, setupPush, systemStatus, type AppTheme, type Settings, type SystemStatus, isTauri, type MessageLayout } from "$lib/backend";
@@ -81,20 +88,56 @@
     onClose,
     onSignOut,
     start = null,
-  }: { userId: string; onClose: () => void; onSignOut: () => void; /** Open on this section. */ start?: Section | null } = $props();
+  }: { userId: string; onClose: () => void; onSignOut: () => void | Promise<void>; /** Open on this section. */ start?: Section | null } = $props();
+
+  /** What failed, right where people look (the pages are long: a line at their end isn't seen). */
+  const fail = (e: unknown) => contextMenu.flash(friendlyError(e));
+
+  // ── Signing out ──
+  let signingOut = $state(false);
+  async function signOut() {
+    if (signingOut) return;
+    const { text, risky } = signOutWarning();
+    const answer = await confirm.ask({
+      title: tr("Sign out of AlwyChat on this device?"),
+      text,
+      action: tr("Sign out"),
+      danger: true,
+      other: risky ? tr("Security & recovery") : undefined,
+    });
+    if (answer === "other") {
+      await open("privacy");
+      sub = "security";
+      return;
+    }
+    if (answer !== true) return;
+    signingOut = true;
+    try {
+      await onSignOut();
+    } finally {
+      signingOut = false;
+    }
+  }
 
   // ── Profile ──
   let nameDraft = $state<string | null>(null);
   let nameBusy = $state(false);
+  let nameError = $state<string | null>(null);
+  const editingName = $derived(nameDraft !== null);
+  $effect(() => {
+    if (editingName) return onBack(() => (nameDraft = null));
+  });
   async function saveName() {
-    if (nameDraft === null) return;
+    if (nameDraft === null || !nameDraft.trim()) return;
+    if (nameDraft.trim() === me.profile?.name) return void (nameDraft = null);
     nameBusy = true;
+    nameError = null;
     try {
       await setDisplayName(nameDraft);
       await me.refresh();
       nameDraft = null;
     } catch (e) {
-      error = String(e);
+      nameError = friendlyError(e);
     } finally {
       nameBusy = false;
     }
@@ -102,6 +145,19 @@
   async function savePhoto(data: string) {
     await setOwnAvatar(data);
     await me.refresh();
+  }
+
+  let removingPhoto = $state(false);
+  async function removePhoto() {
+    removingPhoto = true;
+    try {
+      await setOwnAvatar(null);
+      await me.refresh();
+    } catch (e) {
+      fail(e);
+    } finally {
+      removingPhoto = false;
+    }
   }
 
   // ── Account pages ──
@@ -115,31 +171,38 @@
   });
   // Pages opened from a section (sessions, security…) cover only the section's side.
   setPageLayout("detail");
-  $effect(() => {
-    if (section) return onBack(() => (section = null));
-  });
-  $effect(() => {
-    if (sub) return onBack(() => (sub = null));
-  });
+  /** From the list: whatever was open on top of the previous section goes (a folder being
+   * edited asks first). */
+  async function open(next: Section) {
+    if (folderEdit) await folderPage?.leave();
+    if (folderEdit) return;
+    sub = pinFlow = null;
+    reporting = false;
+    nameError = statusError = null;
+    section = next;
+  }
   async function openAccount(action: string) {
     try {
       await openExternal(await accountUrl(action));
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
   }
 
   // ── Notification rules (push rules, shared with other apps) ──
   let rules = $state<NotificationRules | null>(peek<NotificationRules>("notificationRules") ?? null);
+  let rulesError = $state<string | null>(null);
   let keyword = $state("");
-  $effect(() => {
-    if (hasBackend) notificationRules().then((r) => (rules = remember("notificationRules", r))).catch(() => {});
-  });
+  function loadRules() {
+    rulesError = null;
+    if (hasBackend) notificationRules().then((r) => (rules = remember("notificationRules", r))).catch((e) => (rulesError = friendlyError(e)));
+  }
+  $effect(loadRules);
   async function changeRule(rule: "room_mentions" | "invites", on: boolean) {
     if (!rules) return;
     rules[rule] = on;
     remember("notificationRules", $state.snapshot(rules));
-    await setNotificationRule(rule, on).catch((e) => ((error = String(e)), rules && (rules[rule] = !on)));
+    await setNotificationRule(rule, on).catch((e) => (fail(e), rules && (rules[rule] = !on)));
   }
   async function changeKeyword(word: string, add: boolean) {
     word = word.trim();
@@ -149,7 +212,7 @@
       rules.keywords = add ? [...rules.keywords.filter((k) => k !== word), word] : rules.keywords.filter((k) => k !== word);
       if (add) keyword = "";
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
   }
 
@@ -175,7 +238,7 @@
       if (on && bubbles.on && bubbles.system === "none") await openBubbleSettings();
     } catch (e) {
       input.checked = !on;
-      error = String(e);
+      fail(e);
     } finally {
       bubblesChecking = false;
     }
@@ -189,7 +252,6 @@
   });
   async function choosePush(distributor: string | null) {
     upBusy = true;
-    error = null;
     try {
       await useUnifiedPush(distributor);
       // The distributor answers with an endpoint a moment later.
@@ -200,7 +262,7 @@
       }
       await setupPush(settings?.notifications ?? true);
     } catch (e) {
-      error = String(e);
+      fail(e);
     } finally {
       upBusy = false;
     }
@@ -213,7 +275,7 @@
     try {
       pushTest = await testPush();
     } catch (e) {
-      pushTest = { error: String(e) };
+      pushTest = { error: friendlyError(e) };
     }
   }
   type Step = { label: string; ok: boolean | null; hint?: string };
@@ -221,10 +283,10 @@
     if (!("permission" in t)) return [{ label: tr("The test couldn't run"), ok: false, hint: t.error }];
     const steps: Step[] = [
       { label: tr("Allowed to show notifications"), ok: t.permission, hint: t.permission ? undefined : tr("Turn on “New messages” above, or allow AlwyChat in Android's settings.") },
-      { label: tr("Push available in this app"), ok: t.token, hint: t.token ? undefined : tr("No push service ready (Firebase or a UnifiedPush app): notifications only arrive while AlwyChat is open.") },
+      { label: tr("This phone can receive notifications"), ok: t.token, hint: t.token ? undefined : tr("Google's notification service isn't answering, so notifications only arrive while AlwyChat is open. Restart AlwyChat, then test again.") },
     ];
     if (!t.token) return steps;
-    steps.push({ label: tr("Your server knows this phone"), ok: !!t.registered, hint: t.registered ? undefined : "The registration didn't stick; try again in a moment." });
+    steps.push({ label: tr("Your server can reach this phone"), ok: !!t.registered, hint: t.registered ? undefined : tr("Your server hasn't noted this phone yet. Restart AlwyChat, then test again.") });
     if (t.internal) {
       // A private gateway (only the homeserver reaches it): the phone can't send
       // through it. Proof instead: the last real notification that arrived, and a sample.
@@ -244,9 +306,9 @@
       return steps;
     }
     steps.push({
-      label: tr("Push gateway → Google → this phone"),
+      label: tr("A test notification goes through"),
       ok: !!t.gateway_ok && !t.rejected,
-      hint: t.error ?? (t.rejected ? tr("Google doesn't know this phone's token: restart AlwyChat and try again.") : tr("A notification should appear within a few seconds.")),
+      hint: t.error ? friendlyError(t.error) : (t.rejected ? tr("Google doesn't recognise this phone. Restart AlwyChat, then test again.") : tr("A notification should appear within a few seconds.")),
     });
     return steps;
   }
@@ -260,7 +322,7 @@
   const server = $derived(userId.split(":").slice(1).join(":"));
   const TEXT_SIZES = [
     { value: 90, label: tr("Small") },
-    { value: 100, label: "Default" },
+    { value: 100, label: tr("Default") },
     { value: 115, label: tr("Large") },
     { value: 130, label: tr("Huge") },
   ];
@@ -283,8 +345,10 @@
   });
   const statusChanged = $derived(([statusEmoji, statusText.trim()].filter(Boolean).join(" ") || null) !== statusSaved);
 
+  let statusError = $state<string | null>(null);
   async function saveStatus(clear = false) {
     statusBusy = true;
+    statusError = null;
     try {
       if (clear) {
         statusEmoji = "";
@@ -295,7 +359,7 @@
       await profiles.refresh([userId], 0);
       statusSaved = profiles.statusLabel(userId);
     } catch (e) {
-      error = String(e);
+      statusError = friendlyError(e);
     } finally {
       statusBusy = false;
     }
@@ -307,7 +371,7 @@
       shareZone = on;
     } catch (e) {
       shareZone = !on;
-      error = String(e);
+      fail(e);
     }
   }
 
@@ -315,9 +379,9 @@
   let system = $state<SystemStatus | null>(null);
   let error = $state<string | null>(null);
   let folderEdit = $state<Folder | "new" | null>(null);
-  $effect(() => {
-    if (folderEdit) return onBack(() => (folderEdit = null));
-  });
+  /** On a wide screen a section is always open beside the list: closing it (Escape) closes both. */
+  const closeSection = () => (wide.current ? onClose() : void (section = null));
+  let folderPage = $state<FolderPage>();
   // ── App lock: set, change or turn off the PIN, step by step ──
   type PinFlow = {
     mode: "set" | "change" | "disable";
@@ -327,9 +391,6 @@
     notice?: string;
   };
   let pinFlow = $state<PinFlow | null>(null);
-  $effect(() => {
-    if (pinFlow) return onBack(() => (pinFlow = null));
-  });
   const LOCK_AFTER = [
     { s: 60, label: tr("After 1 minute away") },
     { s: 300, label: tr("After 5 minutes away") },
@@ -349,12 +410,12 @@
           : tr("Enter it again"),
   );
 
-  async function pinStep(pin: string): Promise<string | null> {
+  async function pinStep(pin: string): Promise<string | null | { wait: number }> {
     const flow = pinFlow;
     if (!flow) return null;
     if (flow.step === "current") {
       const r = await unlockApp(pin);
-      if (r.result === "wait") return tr("Too many tries. Wait {seconds} s", { seconds: r.seconds });
+      if (r.result === "wait") return { wait: r.seconds };
       if (r.result === "wrong") return tr("Wrong PIN");
       if (flow.mode === "disable") {
         await setAppLock(null);
@@ -377,7 +438,7 @@
     return null;
   }
 
-  const move = (id: string, by: -1 | 1) => spaces.moveFolder(id, by).catch((e) => (error = String(e)));
+  const move = (id: string, by: -1 | 1) => spaces.moveFolder(id, by).catch(fail);
 
   type BoolKey = { [K in keyof Settings]: Settings[K] extends boolean ? K : never }[keyof Settings];
   type Toggle = { key: BoolKey; label: string; hint: string };
@@ -420,7 +481,7 @@
     {
       key: "hide_deleted",
       label: tr("Hide deleted messages"),
-      hint: tr("Off: \"Message deleted\" stays where the message was. Each chat can choose for itself in its settings. On this device."),
+      hint: tr("Off: “Message deleted” stays where the message was. Each chat can choose for itself in its settings. On this device."),
     },
   ];
 
@@ -440,7 +501,7 @@
     try {
       system = await systemStatus();
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
   }
 
@@ -451,12 +512,12 @@
       await autostartSet(on);
       autostart = on;
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
   }
 
   onMount(() => {
-    if (!prefs.settings) prefs.load().catch((e) => (error = String(e)));
+    if (!prefs.settings) prefs.load().catch((e) => (error = friendlyError(e)));
     if (isTauri && !isAndroid && !isIOS) autostartGet().then((on) => (autostart = on), () => {});
     void refreshSystem();
     // Coming back from Android's settings pages: show what the user changed there.
@@ -469,8 +530,16 @@
     try {
       await prefs.save(change);
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
+  }
+
+  let sizes = $state<HTMLElement>();
+  async function setTextSize(scale: number) {
+    await save({ text_scale: scale });
+    // Everything above grew or shrank too: the buttons stay in view to compare.
+    await tick();
+    sizes?.scrollIntoView({ block: "nearest" });
   }
 
   async function toggle(key: BoolKey) {
@@ -483,15 +552,14 @@
     const on = !notificationsOn;
     await save({ notifications: on });
     if (on && !system?.notifications) await fix("notifications");
-    if (isAndroid) setupPush(on).catch((e) => (error = `Push: ${e}`));
+    if (isAndroid) setupPush(on).catch((e) => fail(e));
   }
 
   async function fix(what: "notifications" | "battery" | "backgroundData" | "fullScreenCalls") {
-    error = null;
     try {
       system = await systemStatus(what);
     } catch (e) {
-      error = String(e);
+      fail(e);
     }
   }
 </script>
@@ -513,41 +581,46 @@
       {#if nameDraft !== null}
         <form class="name-row" onsubmit={(e) => (e.preventDefault(), saveName())}>
           <!-- svelte-ignore a11y_autofocus -->
-          <input class="m-input" bind:value={nameDraft} maxlength="60" placeholder={tr("Your name")} autofocus />
-          <button class="m-btn" disabled={nameBusy}>{tr("Save")}</button>
+          <input class="m-input" bind:value={nameDraft} maxlength="60" placeholder={tr("Your name")} aria-label={tr("Your name")} autofocus />
+          <button class="m-btn" disabled={nameBusy || !nameDraft.trim()}>{tr("Save")}</button>
+          <button type="button" class="icon-btn" onclick={() => (nameDraft = null)} aria-label={tr("Cancel")} title={tr("Cancel")}><X size={18} /></button>
         </form>
+        {#if nameError}<p class="error small" role="alert">{nameError}</p>{/if}
       {:else}
-        <button class="name" onclick={() => (nameDraft = me.profile?.name ?? "")} title={tr("Change your name")}>{me.profile?.name ?? userId}</button>
+        <button class="name" onclick={() => ((nameDraft = me.profile?.name ?? ""), (nameError = null))} title={tr("Change your name")}>{me.profile?.name ?? userId}<Pencil size={15} /></button>
       {/if}
       <small>{userId}</small>
+      {#if me.profile?.avatar}
+        <button class="remove-photo" disabled={removingPhoto} onclick={removePhoto}>{tr("Remove photo")}</button>
+      {/if}
     </div>
 
-    <button class="m-row" class:active={wide.current && section === "status"} onclick={() => (section = "status")}>
+    <button class="m-row" class:active={wide.current && section === "status"} onclick={() => open("status")}>
       <span class="m-icon"><Smile size={20} /></span><span class="m-text"><strong>{tr("Status")}</strong><small>{profiles.statusLabel(userId) ?? tr("Set a status")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "notifications"} onclick={() => (section = "notifications")}>
-      <span class="m-icon"><Bell size={20} /></span><span class="m-text"><strong>{tr("Notifications")}</strong><small>{tr("{value} · mentions, keywords", { value: notificationsOn ? "On" : "Off" })}</small></span><ChevronRight size={18} />
+    <button class="m-row" class:active={wide.current && section === "notifications"} onclick={() => open("notifications")}>
+      <span class="m-icon"><Bell size={20} /></span><span class="m-text"><strong>{tr("Notifications")}</strong><small>{isWeb ? tr("Only in the apps for now") : notificationsOn ? tr("On · mentions, keywords") : trc("notifications", "Off")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "voice"} onclick={() => (section = "voice")}>
+    <button class="m-row" class:active={wide.current && section === "voice"} onclick={() => open("voice")}>
       <span class="m-icon"><Mic size={20} /></span><span class="m-text"><strong>{tr("Voice & video")}</strong><small>{tr("Microphone, speakers, camera, push to talk")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "privacy"} onclick={() => (section = "privacy")}>
-      <span class="m-icon"><Lock size={20} /></span><span class="m-text"><strong>{tr("Privacy & security")}</strong><small>{tr("Read receipts, app lock, sessions, blocked people")}</small></span><ChevronRight size={18} />
+    <button class="m-row" class:active={wide.current && section === "privacy"} onclick={() => open("privacy")}>
+      <span class="m-icon"><Lock size={20} /></span><span class="m-text"><strong>{tr("Privacy & security")}</strong><small>{tr("Read receipts, app lock, devices, blocked people")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "appearance"} onclick={() => (section = "appearance")}>
+    <button class="m-row" class:active={wide.current && section === "appearance"} onclick={() => open("appearance")}>
       <span class="m-icon"><Palette size={20} /></span><span class="m-text"><strong>{tr("Appearance")}</strong><small>{tr("Language, time format, theme, text size, effects")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "chats"} onclick={() => (section = "chats")}>
+    <button class="m-row" class:active={wide.current && section === "chats"} onclick={() => open("chats")}>
       <span class="m-icon"><MessagesSquare size={20} /></span><span class="m-text"><strong>{tr("Chats & media")}</strong><small>{tr("Spaces in Chats, folders, photo quality")}</small></span><ChevronRight size={18} />
     </button>
-    <button class="m-row" class:active={wide.current && section === "about"} onclick={() => (section = "about")}>
+    <button class="m-row" class:active={wide.current && section === "about"} onclick={() => open("about")}>
       <span class="m-icon"><Info size={20} /></span><span class="m-text"><strong>{tr("About")}</strong><small>{version ? tr("AlwyChat {version}", { version: version }) : tr("AlwyChat")}</small></span><ChevronRight size={18} />
     </button>
     <button class="m-row" onclick={() => openAccount("profile")}>
       <span class="m-icon"><ExternalLink size={20} /></span><span class="m-text"><strong>{tr("Manage account")}</strong><small>{tr("Email, password, deactivation (your server's account page)")}</small></span>
     </button>
-    <button class="m-row danger" onclick={onSignOut}>
-      <span class="m-icon"><LogOut size={20} /></span><span class="m-text"><strong>{tr("Sign out")}</strong></span>
+    <button class="m-row danger" disabled={signingOut} onclick={signOut}>
+      <span class="m-icon"><LogOut size={20} /></span><span class="m-text"><strong>{signingOut ? tr("Signing out…") : tr("Sign out")}</strong></span>
     </button>
   {:else if !error}
     <p class="muted">{tr("Loading…")}</p>
@@ -556,7 +629,7 @@
 </Page>
 
 {#if section === "status"}
-  <Page title={tr("Status")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Status")} onClose={closeSection} layout="section">
     {#if settings}
     <div class="status-emoji" role="radiogroup" aria-label={tr("Status emoji")}>
       {#each STATUS_EMOJI as e (e)}
@@ -582,6 +655,7 @@
         <button class="status-clear" disabled={statusBusy} onclick={() => saveStatus(true)}>{tr("Clear")}</button>
       {/if}
     </div>
+    {#if statusError}<p class="error small" role="alert">{statusError}</p>{/if}
     <small class="status-hint">{tr("Anyone who can see your profile sees it, in AlwyChat and other apps that support statuses.")}</small>
     <label class="toggle">
       <span>
@@ -591,25 +665,32 @@
       <input type="checkbox" role="switch" checked={shareZone} onchange={(e) => toggleZone(e.currentTarget.checked)} />
     </label>
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if section === "notifications"}
-  <Page title={tr("Notifications")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Notifications")} onClose={closeSection} layout="section">
     {#if settings}
     <h3 class="section">{tr("Notifications")}</h3>
+    {#if isWeb}
+      {@const app = nativeApp()}
+      <p class="m-hint">{tr("The web version can't notify you yet: you see new messages when you open this page.")}</p>
+      {#if app}<button class="m-btn plain" onclick={() => openExternal(app.url)}>{tr("Get the AlwyChat app for {system}", { system: app.system })}</button>{/if}
+    {:else}
     <label class="toggle">
       <span>
         <strong>{tr("New messages")}</strong>
         <small>
-          {tr("{value} Follows your mute and mention settings.", { value: isAndroid ? "While AlwyChat isn't on screen." : "While AlwyChat isn't in front." })}
+          {touchKeyboard
+            ? tr("While AlwyChat isn't on screen. Follows your mute and mention settings.")
+            : tr("While you're in another window. Follows your mute and mention settings.")}
           {#if settings.notifications && system && !system.notifications}
-            <em>{tr("Turned off in {value} settings.", { value: isAndroid ? "Android" : "system" })}</em>
+            <em>{touchKeyboard ? tr("Turned off in your phone's settings.") : tr("Turned off in your computer's settings.")}</em>
           {/if}
         </small>
       </span>
       <input type="checkbox" role="switch" checked={notificationsOn} onchange={toggleNotifications} />
     </label>
+    {/if}
     {#if isAndroid && notificationsOn && system}
       <div class="check">
         <span class="mark" class:ok={system.batteryUnrestricted}>{system.batteryUnrestricted ? "✓" : "!"}</span>
@@ -673,7 +754,7 @@
             type="checkbox"
             role="switch"
             checked={bubbles.all}
-            onchange={(e) => void setBubbles({ all: e.currentTarget.checked }).then((s) => (bubbles = s), (err) => (error = String(err)))}
+            onchange={(e) => void setBubbles({ all: e.currentTarget.checked }).then((s) => (bubbles = s), fail)}
           />
         </label>
         <div class="check">
@@ -716,23 +797,29 @@
         </form>
       </div>
     {/if}
+    {#if !rules}
+      {#if rulesError}
+        <p class="error small" role="alert">{tr("Couldn't load your notification rules (mentions, invites, keywords).")} {rulesError}</p>
+        <button class="m-btn plain" onclick={loadRules}>{tr("Try again")}</button>
+      {:else}<p class="m-hint">{tr("Loading…")}</p>{/if}
+    {/if}
     {#if isAndroid && up}
-      <h3 class="section">{tr("Push service")}</h3>
+      <h3 class="section">{tr("How notifications arrive")}</h3>
       <label class="toggle">
-        <span><strong>{tr("Google (Firebase)")}</strong><small>{tr("Through your server's AlwyChat gateway and Google.")}</small></span>
+        <span><strong>{tr("Through Google (recommended)")}</strong><small>{tr("Google only learns that something arrived, never what it says.")}</small></span>
         <input type="radio" name="push-service" checked={!up.current} disabled={upBusy} onchange={() => choosePush(null)} />
       </label>
       {#each up.distributors as d (d.id)}
         <label class="toggle">
           <span>
             <strong>{d.name}</strong>
-            <small>{up.current === d.id ? (up.endpoint ? tr("UnifiedPush, no Google · ready") : tr("UnifiedPush, no Google · registering…")) : tr("UnifiedPush, no Google: works with any Matrix server")}</small>
+            <small>{up.current === d.id ? (up.endpoint ? tr("Without Google · ready") : tr("Without Google · getting ready…")) : tr("Without Google, on any server")}</small>
           </span>
           <input type="radio" name="push-service" checked={up.current === d.id} disabled={upBusy} onchange={() => choosePush(d.id)} />
         </label>
       {/each}
       {#if !up.distributors.length}
-        <p class="hint">{tr("For notifications without Google (or on a server without AlwyChat's gateway), install a UnifiedPush app such as ntfy, then choose it here.")}</p>
+        <p class="hint">{tr("Prefer to do without Google? Install a free app such as ntfy (UnifiedPush), then choose it here.")}</p>
       {/if}
     {/if}
     {#if isAndroid}
@@ -752,16 +839,15 @@
       {/if}
     {/if}
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if section === "voice"}
-  <Page title={tr("Voice & video")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Voice & video")} onClose={closeSection} layout="section">
     <VoiceSettings />
   </Page>
 {/if}
 {#if section === "privacy"}
-  <Page title={tr("Privacy & security")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Privacy & security")} onClose={closeSection} layout="section">
     {#if settings}
     <h3 class="section">{tr("Privacy")}</h3>
     {#each privacy as t (t.key)}{@render row(t)}{/each}
@@ -769,7 +855,7 @@
     <label class="toggle">
       <span>
         <strong>{tr("Lock with a PIN")}</strong>
-        <small>{tr("Asked when AlwyChat opens and after you've been away. It hides the app; messages on this device aren't encrypted with it.")}</small>
+        <small>{tr("Asked when AlwyChat opens and after you've been away. It hides the app; messages on this device aren't encrypted with it.")} {tr("If you forget the PIN, the only way in is to sign out and sign in again.")}</small>
       </span>
       <input
         type="checkbox"
@@ -793,7 +879,7 @@
       </label>
       {#if appLock.state.biometry}
         <label class="toggle">
-          <span><strong>{tr("Unlock with {value}", { value: appLock.state.biometry === "face" ? "face" : "fingerprint" })}</strong></span>
+          <span><strong>{appLock.state.biometry === "face" ? tr("Unlock with your face") : tr("Unlock with your fingerprint")}</strong></span>
           <input type="checkbox" role="switch" checked={settings.app_lock_biometric} onchange={() => toggle("app_lock_biometric")} />
         </label>
       {/if}
@@ -810,42 +896,27 @@
     {/if}
     <h3 class="section">{tr("Account security")}</h3>
     <button class="m-row" onclick={() => (sub = "devices")}>
-      <span class="m-icon"><Laptop size={20} /></span><span class="m-text"><strong>{tr("Sessions")}</strong><small>{tr("Where you're signed in")}</small></span><ChevronRight size={18} />
+      <span class="m-icon"><Laptop size={20} /></span><span class="m-text"><strong>{tr("Devices")}</strong><small>{tr("Where you're signed in")}</small></span><ChevronRight size={18} />
     </button>
     <button class="m-row" onclick={() => (sub = "security")}>
-      <span class="m-icon"><KeyRound size={20} /></span><span class="m-text"><strong>{tr("Security & recovery")}</strong><small>{tr("Verification, key backup, recovery key")}</small></span><ChevronRight size={18} />
+      <span class="m-icon"><KeyRound size={20} /></span><span class="m-text"><strong>{tr("Security & recovery")}</strong><small>{tr("This device, key backup, recovery key")}</small></span><ChevronRight size={18} />
     </button>
     <button class="m-row" onclick={() => (sub = "blocked")}>
       <span class="m-icon"><UserX size={20} /></span><span class="m-text"><strong>{tr("Blocked people")}</strong></span><ChevronRight size={18} />
     </button>
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if section === "appearance"}
-  <Page title={tr("Appearance")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Appearance")} onClose={closeSection} layout="section">
     {#if settings}
     <h3 class="section">{tr("Language")}</h3>
-    <select class="m-input language" value={languageChoice} onchange={(e) => chooseLanguage(e.currentTarget.value)}>
+    <select class="m-input language" value={languageChoice} disabled={call.active} aria-label={tr("Language")} onchange={(e) => (reopenSettings(), chooseLanguage(e.currentTarget.value))}>
       <option value="auto">{tr("Automatic ({name})", { name: languageName(locale) })}</option>
       {#each LANGUAGES as code (code)}<option value={code}>{languageName(code)}</option>{/each}
     </select>
-    <h3 class="section">{tr("Message layout")}</h3>
-    <div class="m-seg">
-      {#each [["auto", tr("Automatic")], ["bubbles", tr("Mine on the right")], ["left", tr("Everyone on the left")]] as [value, label] (value)}
-        <button class:on={(settings.message_layout ?? "auto") === value} onclick={() => save({ message_layout: value as MessageLayout })}>{label}</button>
-      {/each}
-    </div>
-    <p class="m-hint">{tr("Automatic: everyone on the left on wide screens, your messages on the right elsewhere. Each chat can choose for itself in its settings.")}</p>
-    <h3 class="section">{tr("Time format")}</h3>
-    <div class="m-seg">
-      <button class:on={clock.choice === "system"} onclick={() => clock.set("system")}>
-        {tr("System ({format})", { format: clock.system12 ? tr("12-hour") : tr("24-hour") })}
-      </button>
-      <button class:on={clock.choice === "24"} onclick={() => clock.set("24")}>{tr("24-hour")}</button>
-      <button class:on={clock.choice === "12"} onclick={() => clock.set("12")}>{tr("12-hour")}</button>
-    </div>
-    <h3 class="section">{tr("Appearance")}</h3>
+    {#if call.active}<p class="m-hint">{tr("AlwyChat restarts to change language: you can choose it after your call.")}</p>{/if}
+    <h3 class="section">{tr("Theme")}</h3>
     <div class="themes" role="radiogroup" aria-label={tr("Theme")}>
       {#each THEMES as t (t.id)}
         <button role="radio" aria-checked={settings.app_theme === t.id} class:on={settings.app_theme === t.id} onclick={() => save({ app_theme: t.id })}>
@@ -853,29 +924,44 @@
         </button>
       {/each}
     </div>
+    <h3 class="section">{tr("Text size")}</h3>
+    <div class="m-seg" bind:this={sizes}>
+      {#each TEXT_SIZES as t (t.value)}
+        <button class:on={settings.text_scale === t.value} aria-pressed={settings.text_scale === t.value} onclick={() => setTextSize(t.value)}>{t.label}</button>
+      {/each}
+    </div>
+    <h3 class="section">{tr("Message layout")}</h3>
+    <div class="m-seg">
+      {#each [["auto", tr("Automatic")], ["bubbles", tr("Mine on the right")], ["left", tr("Everyone on the left")]] as [value, label] (value)}
+        <button class:on={(settings.message_layout ?? "auto") === value} aria-pressed={(settings.message_layout ?? "auto") === value} onclick={() => save({ message_layout: value as MessageLayout })}>{label}</button>
+      {/each}
+    </div>
+    <p class="m-hint">{tr("Automatic: everyone on the left on wide screens, your messages on the right elsewhere. Each chat can choose for itself in its settings.")}</p>
+    <h3 class="section">{tr("Time format")}</h3>
+    <div class="m-seg">
+      <button class:on={clock.choice === "system"} aria-pressed={clock.choice === "system"} onclick={() => clock.set("system")}>
+        {tr("System ({format})", { format: clock.system12 ? tr("12-hour") : tr("24-hour") })}
+      </button>
+      <button class:on={clock.choice === "24"} aria-pressed={clock.choice === "24"} onclick={() => clock.set("24")}>{tr("24-hour")}</button>
+      <button class:on={clock.choice === "12"} aria-pressed={clock.choice === "12"} onclick={() => clock.set("12")}>{tr("12-hour")}</button>
+    </div>
+    <h3 class="section">{tr("Animations")}</h3>
     {#each appearance as t (t.key)}{@render row(t)}{/each}
     <h3 class="section">{tr("Emoji style")}</h3>
     <div class="m-seg">
       {#each emojiStyle.choices as style (style)}
-        <button class:on={emojiStyle.current === style} onclick={() => emojiStyle.set(style)}>
+        <button class:on={emojiStyle.current === style} aria-pressed={emojiStyle.current === style} onclick={() => emojiStyle.set(style)}>
           {style === "system" ? tr("System") : style === "google" ? "Google" : "Twitter"}
         </button>
       {/each}
     </div>
     {#if emojiStyle.notice}<small class="credit">{tr("{style} emoji can't be drawn on this device, so they're not offered here.", { style: emojiStyle.notice === "google" ? "Google" : "Twitter" })}</small>{/if}
     {#if emojiStyle.current === "twitter"}<small class="credit">{tr("Twemoji graphics © Twitter and contributors, CC-BY 4.0")}</small>{/if}
-    <h3 class="section">{tr("Text size")}</h3>
-    <div class="m-seg">
-      {#each TEXT_SIZES as t (t.value)}
-        <button class:on={settings.text_scale === t.value} onclick={() => save({ text_scale: t.value })}>{t.label}</button>
-      {/each}
-    </div>
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if section === "chats"}
-  <Page title={tr("Chats & media")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("Chats & media")} onClose={closeSection} layout="section">
     {#if settings}
     <h3 class="section">{tr("Chats")}</h3>
     <label class="toggle">
@@ -887,7 +973,7 @@
         type="checkbox"
         role="switch"
         checked={spaces.prefs.show_space_chats}
-        onchange={(e) => spaces.setGlobal(e.currentTarget.checked).catch((err) => (error = String(err)))}
+        onchange={(e) => spaces.setGlobal(e.currentTarget.checked).catch(fail)}
       />
     </label>
     {#each chatsToggles as t (t.key)}{@render row(t)}{/each}
@@ -912,6 +998,7 @@
     </button>
     <h3 class="section">{tr("Media")}</h3>
     {#each media as t (t.key)}{@render row(t)}{/each}
+    <h3 class="section">{tr("Typing")}</h3>
     {#if touchKeyboard}
       <label class="toggle">
         <span><strong>{tr("Scrolling closes the keyboard")}</strong><small>{tr("Scroll through a chat to put the keyboard away.")}</small></span>
@@ -924,17 +1011,17 @@
       </label>
     {/if}
     {#if autostart !== null}
+      <h3 class="section">{tr("This computer")}</h3>
       <label class="toggle">
         <span><strong>{tr("Open when the computer starts")}</strong><small>{onWindows ? tr("AlwyChat opens when you sign in to Windows, so messages and calls reach you.") : tr("AlwyChat starts in the background, so messages and calls reach you.")}</small></span>
         <input type="checkbox" role="switch" checked={autostart} onchange={(e) => setAutostart(e.currentTarget.checked)} />
       </label>
     {/if}
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if section === "about"}
-  <Page title={tr("About")} onClose={() => (section = null)} layout="section">
+  <Page title={tr("About")} onClose={closeSection} layout="section">
     {#if settings}
     <div class="about">
       <img class="about-logo" src={logo} alt="" width="64" height="64" />
@@ -945,8 +1032,8 @@
     <button class="m-btn" onclick={() => (reporting = true)}><Bug size={18} />{tr("Report a problem")}</button>
     <p class="m-hint">{tr("Something doesn't work? Send what happened and the app's technical log to someone who can help.")}</p>
     {#if isTauri && !isAndroid && !isIOS}
-      <button class="m-btn" onclick={() => void restartApp()}><RotateCw size={18} />{tr("Restart AlwyChat")}</button>
-      <button class="m-btn" onclick={() => void quitApp()}><Power size={18} />{tr("Quit AlwyChat")}</button>
+      <button class="m-btn plain" onclick={() => void restartApp()}><RotateCw size={18} />{tr("Restart AlwyChat")}</button>
+      <button class="m-btn plain" onclick={() => void quitApp()}><Power size={18} />{tr("Quit AlwyChat")}</button>
       <p class="m-hint">{tr("Closing the window keeps AlwyChat running so you still get notifications.")}</p>
     {/if}
     {#if isWeb}
@@ -977,16 +1064,15 @@
           <p class="m-hint">{tr("Allow AlwyChat to install updates, then tap here again")}</p>
         {/if}
       {:else}
-        <button class="m-btn" disabled={updates.stage === "checking"} onclick={() => updates.check()}>
+        <button class="m-btn plain" disabled={updates.stage === "checking"} onclick={() => updates.check()}>
           {updates.stage === "checking" ? tr("Checking…") : tr("Check for updates")}
         </button>
         {#if updates.upToDate}<p class="m-hint">{tr("You have the latest version.")}</p>{/if}
       {/if}
-      {#if updates.error}<p class="m-hint">{updates.error}</p>{/if}
+      {#if updates.error}<p class="error small" role="alert">{updates.error}</p>{/if}
       <p class="m-hint">{tr("This version of AlwyChat updates itself: it checks a few times a day and asks before installing.")}</p>
     {/if}
     {/if}
-    {#if error}<p class="error">{error}</p>{/if}
   </Page>
 {/if}
 {#if reporting}<ReportPage onClose={() => (reporting = false)} />{/if}
@@ -996,7 +1082,7 @@
       {#key pinFlow.step}
         <PinPad
           title={pinTitle}
-          hint={pinFlow.notice ?? (pinFlow.step === "new" ? "4 to 12 digits" : null)}
+          hint={pinFlow.notice ?? (pinFlow.step === "new" ? tr("4 to 12 digits") : null)}
           onSubmit={pinStep}
         />
       {/key}
@@ -1015,7 +1101,7 @@
   <ReactionListPage onClose={() => (sub = null)} />
 {/if}
 {#if folderEdit}
-  <FolderPage folder={folderEdit === "new" ? null : folderEdit} onClose={() => (folderEdit = null)} />
+  <FolderPage bind:this={folderPage} folder={folderEdit === "new" ? null : folderEdit} onClose={() => (folderEdit = null)} />
 {/if}
 
 <style>
@@ -1074,6 +1160,9 @@
     color: var(--muted);
   }
   .name {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     margin-top: 8px;
     border: none;
     background: none;
@@ -1082,6 +1171,10 @@
     font-size: 1.3rem;
     font-weight: 700;
     cursor: pointer;
+  }
+  .name :global(svg) {
+    flex: none;
+    color: var(--muted);
   }
   .name-row {
     display: flex;
@@ -1117,7 +1210,7 @@
     padding: 0;
     border: none;
     background: none;
-    color: var(--accent-a);
+    color: var(--accent-a-text);
     font: inherit;
     text-decoration: underline;
     cursor: pointer;
@@ -1338,40 +1431,37 @@
     color: white;
     cursor: pointer;
   }
-  input[type="checkbox"] {
-    appearance: none;
-    flex: none;
-    position: relative;
-    width: 44px;
-    height: 26px;
-    margin: 0;
-    border-radius: 999px;
-    background: var(--surface-hover);
-    cursor: pointer;
-    transition: background 0.2s var(--ease);
-  }
-  input[type="checkbox"]::after {
-    content: "";
-    position: absolute;
-    top: 3px;
-    left: 3px;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: white;
-    transition: transform 0.2s var(--ease);
-  }
-  input[type="checkbox"]:checked {
-    background: var(--accent);
-  }
-  input[type="checkbox"]:checked::after {
-    transform: translateX(18px);
-  }
   .muted {
     color: var(--muted);
   }
   .error {
     color: var(--danger);
+  }
+  .error.small {
+    margin: 6px 0;
+    font-size: 0.9rem;
+  }
+  .remove-photo {
+    min-height: 36px;
+    padding: 4px 12px;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.85rem;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .icon-btn {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 42px;
+    border: none;
+    border-radius: 12px;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
   }
   .hint {
     margin: 4px 16px 8px;

@@ -56,6 +56,8 @@ pub(crate) struct EventMedia {
     pub thumbnail: Option<MediaSource>,
     pub mimetype: Option<String>,
     pub filename: String,
+    /// A view-once photo or video (ours too): shown, never saved.
+    pub view_once: bool,
 }
 
 impl MediaRegistry {
@@ -71,12 +73,21 @@ impl MediaRegistry {
             .cloned()
             .ok_or_else(|| Error::InvalidMedia(key.to_owned()))
     }
+
+    /// To save it: not a view-once photo or video.
+    fn get_to_keep(&self, key: &str) -> Result<EventMedia> {
+        match self.get(key)? {
+            media if media.view_once => Err(Error::ViewOnce),
+            media => Ok(media),
+        }
+    }
 }
 
 impl crate::Core {
-    /// The file name a message's media was sent with (for downloads in a browser).
+    /// The file name a message's media was sent with, for downloads in a browser (so refused
+    /// for a view-once photo).
     pub fn media_filename(&self, key: &str) -> Result<String> {
-        Ok(self.media.get(key)?.filename)
+        Ok(self.media.get_to_keep(key)?.filename)
     }
 
     /// Bytes and MIME type of a timeline message's media (decrypted, cached locally).
@@ -146,7 +157,7 @@ impl crate::Core {
     /// Never overwrites: `photo.jpg` becomes `photo (1).jpg` if taken. (A browser downloads.)
     #[cfg(not(target_family = "wasm"))]
     pub async fn save_event_media(&self, key: &str, dir: &Path) -> Result<PathBuf> {
-        let media = self.media.get(key)?;
+        let media = self.media.get_to_keep(key)?;
         let (bytes, _) = self.event_media(key, false).await?;
         write_unique(dir, &media.filename, &bytes).await
     }

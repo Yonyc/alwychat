@@ -6,6 +6,7 @@ import * as events from "@tauri-apps/api/event";
 import * as opener from "@tauri-apps/plugin-opener";
 import { version } from "../../../package.json";
 import { tr } from "$lib/i18n/index.svelte";
+import { friendlyError } from "$lib/errors";
 
 export const isTauri = core.isTauri();
 
@@ -161,9 +162,14 @@ export function holdUntilRestored(restore: Promise<unknown>) {
 }
 
 export async function invoke<T>(cmd: string, args?: unknown, options?: core.InvokeOptions): Promise<T> {
-  if (isTauri) return core.invoke<T>(cmd, args as core.InvokeArgs, options);
-  if (restoring && !NO_WAIT.has(cmd)) await restoring;
-  return (await web()).invoke(cmd, args ?? {}) as Promise<T>;
+  try {
+    if (isTauri) return await core.invoke<T>(cmd, args as core.InvokeArgs, options);
+    if (restoring && !NO_WAIT.has(cmd)) await restoring;
+    return (await (await web()).invoke(cmd, args ?? {})) as T;
+  } catch (e) {
+    // The core's errors are plain text: shown as they come everywhere, so worded for people here.
+    throw typeof e === "string" ? friendlyError(e) : e;
+  }
 }
 
 /** Same shape as Tauri's `Channel`: the core calls `onmessage` with each message. */
@@ -181,7 +187,13 @@ export function listen<T>(name: string, handler: (event: { payload: T }) => void
   return Promise.resolve(() => void set.delete(handler as Handler));
 }
 
-export const getVersion = () => (isTauri ? app.getVersion() : Promise.resolve(version));
+/** The web version also says when it was built (build-web.sh): its number alone doesn't change
+ * from one deployment to the next. */
+export const getVersion = () => {
+  if (isTauri) return app.getVersion();
+  const built = import.meta.env.VITE_BUILD_STAMP as string | undefined;
+  return Promise.resolve(built ? `${version} (${built})` : version);
+};
 
 export async function onBackButtonPress(handler: () => void) {
   if (isTauri) return app.onBackButtonPress(handler);

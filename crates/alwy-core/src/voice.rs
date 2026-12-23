@@ -23,8 +23,10 @@ impl crate::Core {
         mime: &str,
         duration_ms: u64,
         waveform: Vec<f32>,
+        reply_to: Option<&str>,
     ) -> Result<()> {
-        let timeline = self.timeline(room_id)?;
+        let timeline = self.sending_timeline(room_id).await?;
+        let in_reply_to = crate::timeline::reply_target(reply_to)?;
         let (bytes, mime) = if mime.starts_with("audio/webm") {
             (webm_to_ogg(&bytes)?, "audio/ogg")
         } else {
@@ -42,6 +44,7 @@ impl crate::Core {
                 size: u32::try_from(bytes.len()).ok().map(Into::into),
                 waveform: Some(resample(&waveform, WAVEFORM_BARS)),
             })),
+            in_reply_to,
             ..Default::default()
         };
         let mime: mime::Mime = mime

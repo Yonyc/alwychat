@@ -73,7 +73,19 @@ function wav(buffer: AudioBuffer): Uint8Array {
   return file;
 }
 
+/** The sound being added (the form in SoundboardPanel). Kept here so that closing the panel
+ * with a tap beside it doesn't lose it; gone when added, cancelled or the call ends. */
+export interface SoundDraft {
+  name: string;
+  /** The name came from the file: another file replaces it. */
+  autoName: boolean;
+  emoji: string;
+  picked: AudioBuffer | null;
+  trimmed: boolean;
+}
+
 class Soundboard {
+  draft = $state<SoundDraft | null>(null);
   roomId = $state<string | null>(null);
   sounds = $state<Sound[]>([]);
   canEdit = $state(false);
@@ -135,12 +147,12 @@ class Soundboard {
   }
 
   /** Pick an audio file (Android: the system picker; elsewhere the file input's file). */
-  async pickAndroid(): Promise<Blob | null> {
+  async pickAndroid(): Promise<{ file: Blob; name: string } | null> {
     const [picked] = await pickFiles("files");
     if (!picked) return null;
     try {
       const response = await fetch(pickedMediaUrl(picked.path));
-      return await response.blob();
+      return { file: await response.blob(), name: picked.name };
     } finally {
       void discardPicked(picked);
     }

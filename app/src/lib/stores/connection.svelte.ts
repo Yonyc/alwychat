@@ -1,5 +1,5 @@
 // The sync connection, for the bar above the chat list. Short blips aren't shown.
-import { resumeSync, subscribeConnection, type ConnectionStatus } from "$lib/backend";
+import { browserOffline, isWeb, resumeSync, subscribeConnection, type ConnectionStatus } from "$lib/backend";
 
 /** Only show the bar if a non-online state lasts this long (a normal start stays silent). */
 const SHOW_AFTER_MS = 1500;
@@ -19,6 +19,10 @@ class Connection {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") void resumeSync().catch(() => {});
     });
+    if (!isWeb) return;
+    window.addEventListener("offline", () => void browserOffline(true));
+    window.addEventListener("online", () => void browserOffline(false));
+    if (navigator.onLine === false) void browserOffline(true);
   }
 
   #set(status: ConnectionStatus) {

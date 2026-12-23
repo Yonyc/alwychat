@@ -1,6 +1,8 @@
+import { timers } from "./timers.svelte";
 import { subscribeChatList, type RoomSummary } from "$lib/backend";
 import { applyDiffs } from "./list";
 import type { ListDiff } from "$lib/backend";
+import { stored } from "$lib/stored";
 
 /** How long a new message may wait for its chat to be loaded before it shows anyway. */
 const HOLD_MS = 1000;
@@ -26,6 +28,18 @@ function newMessages(rooms: RoomSummary[], diffs: ListDiff<RoomSummary>[]): Map<
 const KEPT_PREFIX = "alwychat.chats:";
 const KEPT_ROWS = 40;
 
+/** What the core says of a disappeared message (rooms.rs), which it only knows of when the row changes. */
+const DISAPPEARED = "Message disappeared";
+/** The row's latest message has disappeared: nothing of it shows, nor who wrote it. */
+export function previewGone(room: RoomSummary): boolean {
+  const l = room.latest;
+  if (!l || l.is_message === false || l.is_sending || l.failed) return false;
+  return l.text === DISAPPEARED || timers.gone(room.id, l.timestamp);
+}
+/** The row without the text of a disappeared message. */
+const scrubbed = (r: RoomSummary): RoomSummary =>
+  r.latest && previewGone(r) ? { ...r, latest: { ...r.latest, text: DISAPPEARED, sender_name: null } } : r;
+
 /** The chat list, kept in sync with the core's live list. */
 class ChatList {
   rooms = $state<RoomSummary[]>([]);
@@ -45,6 +59,16 @@ class ChatList {
   /** Our own user ID (signed in). */
   userId = $state<string | null>(null);
 
+  /** Android's chat bubble: last time's rows, without following the live list (the core has one
+   * subscriber, the app's own window). Enough to forward to a recent chat, or find a person. */
+  useKept(userId: string, room?: RoomSummary) {
+    this.userId = userId;
+    const kept = stored<RoomSummary[]>(KEPT_PREFIX + userId, []);
+    const rows = Array.isArray(kept) ? kept : [];
+    this.rooms = room ? [room, ...rows.filter((r) => r.id !== room.id)] : rows;
+    this.loaded = true;
+  }
+
   async start(userId: string) {
     this.userId = userId;
     this.error = null;
@@ -55,6 +79,8 @@ class ChatList {
       const kept = JSON.parse(localStorage.getItem(this.#key) ?? "[]");
       if (!this.loaded && Array.isArray(kept) && kept.length) {
         this.rooms = kept;
+        // What disappeared while the app was closed doesn't stay readable in there either.
+        localStorage.setItem(this.#key, JSON.stringify(kept.map(scrubbed)));
         this.loaded = true;
         this.#arriving = [];
         // An account whose chats are all gone since: don't keep showing them.
@@ -63,6 +89,7 @@ class ChatList {
     } catch {
       // Damaged or blocked storage: the list comes from the core as usual.
     }
+    timers.start();
     try {
       await subscribeChatList((diffs) => {
         if (this.#arriving) {
@@ -124,7 +151,7 @@ class ChatList {
     if (!this.#key || this.#arriving || !this.loaded) return;
     try {
       // Nobody is "sending" or in a call by the time this is shown again.
-      const rows = this.rooms.slice(0, KEPT_ROWS).map((r) => ({
+      const rows = this.rooms.slice(0, KEPT_ROWS).map(scrubbed).map((r) => ({
         ...r,
         in_call: [],
         latest: r.latest && { ...r.latest, is_sending: false },
@@ -147,6 +174,7 @@ class ChatList {
     clearTimeout(this.#saveTimer);
     if (signedOut && this.#key) {
       try {
+        timers.forget();
         localStorage.removeItem(this.#key);
       } catch {
         // Nothing kept then.

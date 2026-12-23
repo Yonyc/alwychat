@@ -4,6 +4,7 @@
   import { endPoll, votePoll, type MessageContent } from "$lib/backend";
   import Avatar from "./Avatar.svelte";
   import ReadersSheet from "./ReadersSheet.svelte";
+  import { friendlyError } from "$lib/errors";
 
   type Poll = Extract<MessageContent, { kind: "poll" }>;
   let { roomId, pollId, poll }: { roomId: string; pollId: string; poll: Poll } = $props();
@@ -32,7 +33,7 @@
     try {
       await votePoll(roomId, pollId, next);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     } finally {
       picking = null;
     }
@@ -43,7 +44,7 @@
     try {
       await endPoll(roomId, pollId);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
   }
 
@@ -89,7 +90,7 @@
       <button class="end" onclick={end}>{tr("End poll")}</button>
     {/if}
   </div>
-  {#if error}<small class="error">{error}</small>{/if}
+  {#if error}<small class="error" role="alert">{error}</small>{/if}
 </div>
 {#if votesOpen}
   <ReadersSheet

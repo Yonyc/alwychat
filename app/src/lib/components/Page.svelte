@@ -24,6 +24,8 @@
   import { fly } from "svelte/transition";
   import { sidePanels } from "$lib/stores/panel.svelte";
   import { onBack } from "$lib/back.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { calm } from "$lib/motion";
 
   /** A full-screen page (settings and the like) that slides in over the app. */
   let {
@@ -33,6 +35,7 @@
     layout = getContext<PageLayout | undefined>(LAYOUT) ?? "full",
     cancel = false,
     actions,
+    footer,
   }: {
     title: string;
     onClose: () => void;
@@ -42,6 +45,8 @@
     cancel?: boolean;
     /** Buttons on the right of the title (search…). */
     actions?: Snippet;
+    /** Stays at the bottom, under what scrolls (above the phone's keyboard). */
+    footer?: Snippet;
   } = $props();
 
   // Android's back gesture does what the ← (or Cancel) button does, for every page: pages that
@@ -64,7 +69,7 @@
   });
 </script>
 
-<div class="page {layout}" role="dialog" aria-modal="true" aria-label={title} transition:fly={{ x: 48, duration: 220 }}>
+<div class="page {layout}" role="dialog" aria-modal="true" aria-label={title} use:focusTrap={{ trap: layout === "full" || innerWidth < 900 }} transition:fly={{ x: 48, duration: calm(220) }}>
   <header data-tauri-drag-region="deep">
     {#if cancel}
       <h2>{title}</h2>
@@ -87,6 +92,7 @@
       </svelte:boundary>
     </div>
   </div>
+  {#if footer}{@render footer()}{/if}
 </div>
 
 <style>
@@ -172,6 +178,10 @@
   }
 
   @media (min-width: 900px) {
+    /* As tall as with a back arrow (a section has none): the title bars of the columns line up. */
+    header {
+      min-height: 63px;
+    }
     .page.list {
       right: auto;
       width: var(--settings-list);

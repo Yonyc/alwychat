@@ -1,6 +1,7 @@
 // AlwyChat updating itself (desktop and Android apps built by CI, see src-tauri/src/updates.rs):
 // checked a little after start and every few hours; the chat list shows a banner, Settings →
 // About has "Check for updates".
+import { friendlyError } from "$lib/errors";
 import { updateCheck, updateInstall, updatesItself, type UpdateInfo } from "$lib/backend";
 
 type Stage = "idle" | "checking" | "downloading" | "installing" | "needs-permission";
@@ -48,7 +49,7 @@ class Updates {
       this.available = await updateCheck();
       this.upToDate = !this.available;
     } catch (e) {
-      this.error = String(e);
+      this.error = friendlyError(e);
     } finally {
       this.stage = "idle";
     }
@@ -74,7 +75,7 @@ class Updates {
         }
       });
     } catch (e) {
-      this.error = String(e);
+      this.error = friendlyError(e);
       this.stage = "idle";
     }
   }

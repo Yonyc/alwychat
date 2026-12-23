@@ -13,6 +13,8 @@
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
   import { onBack } from "$lib/back.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { calm } from "$lib/motion";
   import ZoomIn from "@lucide/svelte/icons/zoom-in";
   import ZoomOut from "@lucide/svelte/icons/zoom-out";
 
@@ -60,9 +62,19 @@
     cy = Math.min(H - halfH, Math.max(halfH, cy));
   }
 
-  function setZoom(z: number) {
+  /** Zoom to `z`, keeping what's under (x, y) there (px from the frame's centre). */
+  function setZoom(z: number, x = 0, y = 0) {
+    const before = scale;
     zoom = Math.min(MAX_ZOOM, Math.max(1, z));
+    cx += x / before - x / scale;
+    cy += y / before - y / scale;
     clamp();
+  }
+
+  /** Screen position → px from the frame's centre. */
+  function fromCentre(clientX: number, clientY: number) {
+    const r = stage!.getBoundingClientRect();
+    return { x: clientX - r.left - r.width / 2, y: clientY - r.top - r.height / 2 };
   }
 
   onMount(() => {
@@ -80,37 +92,52 @@
   });
   $effect(() => onBack(() => onDone(null)));
 
-  // Pointers: one = move, two = pinch.
+  // Pointers: one = move, two = pinch (the photo follows the point between the fingers).
   const pointers = new Map<number, { x: number; y: number }>();
-  let pinch: { dist: number; zoom: number } | null = null;
-  const distance = () => {
+  const spread = () => {
     const [a, b] = [...pointers.values()];
-    return Math.hypot(a.x - b.x, a.y - b.y);
+    return { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
   };
+  function drag(dx: number, dy: number) {
+    cx -= dx / scale;
+    cy -= dy / scale;
+    clamp();
+  }
 
   function down(e: PointerEvent) {
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 2) pinch = { dist: distance(), zoom };
   }
   function move(e: PointerEvent) {
     const last = pointers.get(e.pointerId);
     if (!last) return;
-    if (pointers.size === 1) {
-      cx -= (e.clientX - last.x) / scale;
-      cy -= (e.clientY - last.y) / scale;
-      clamp();
+    const now = { x: e.clientX, y: e.clientY };
+    if (pointers.size === 2) {
+      const from = spread();
+      pointers.set(e.pointerId, now);
+      const to = spread();
+      drag(to.x - from.x, to.y - from.y);
+      const at = fromCentre(to.x, to.y);
+      setZoom((zoom * to.dist) / from.dist, at.x, at.y);
+      return;
     }
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size === 2 && pinch) setZoom((pinch.zoom * distance()) / pinch.dist);
+    pointers.set(e.pointerId, now);
+    if (pointers.size === 1) drag(now.x - last.x, now.y - last.y);
   }
   function up(e: PointerEvent) {
     pointers.delete(e.pointerId);
-    if (pointers.size < 2) pinch = null;
   }
   function wheel(e: WheelEvent) {
     e.preventDefault();
-    setZoom(zoom * Math.exp(-e.deltaY / 400));
+    const at = fromCentre(e.clientX, e.clientY);
+    setZoom(zoom * Math.exp(-e.deltaY / 400), at.x, at.y);
+  }
+
+  /** Enter = Use (Escape is `onBack`), unless a button has the focus: it does its own thing. */
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== "Enter" || e.defaultPrevented || e.isComposing || (e.target as Element)?.closest?.("button")) return;
+    e.preventDefault();
+    done();
   }
 
   /** Previews at the sizes people will see it (avatars: profile, chat list, messages). */
@@ -123,7 +150,9 @@
   }
 </script>
 
-<div class="cropper" transition:fade={{ duration: 120 }} role="dialog" aria-modal="true" aria-label={tr("Move and zoom")}>
+<svelte:window onkeydown={onKey} />
+
+<div class="cropper" use:focusTrap transition:fade={{ duration: calm(120) }} role="dialog" aria-modal="true" aria-label={tr("Move and zoom")}>
   <header>
     <button class="text" onclick={() => onDone(null)}>{tr("Cancel")}</button>
     <h2>{tr("Move and zoom")}</h2>
@@ -133,6 +162,7 @@
   <div
     class="stage"
     bind:this={stage}
+    data-keeps-edge
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
@@ -185,11 +215,17 @@
     color: #fff;
     padding-bottom: var(--safe-bottom);
   }
+  /* Black under the phone's bars too. */
+  :global(html.edges) .cropper {
+    box-shadow:
+      0 calc(-1 * var(--edge-top)) #000,
+      0 var(--edge-bottom) #000;
+  }
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 8px;
+    padding: 10px calc(8px + var(--window-controls)) 10px 8px;
   }
   h2 {
     margin: 0;

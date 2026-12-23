@@ -49,6 +49,7 @@ const HANDWRITTEN: &[&str] = &[
     // Web only:
     "media_filename",
     "recent_log",
+    "browser_offline",
 ];
 
 type Reply = Result<JsValue, JsValue>;
@@ -391,6 +392,13 @@ async fn handwritten(cmd: &str, args: &Args) -> Option<Reply> {
         | "call_alert"
         | "location_notification" => infallible(()),
         "setup_push" => infallible(false),
+        "browser_offline" => {
+            let offline = args.get("offline");
+            match offline {
+                Ok(offline) => fallible(core.set_browser_offline(offline)),
+                Err(e) => Err(e),
+            }
+        }
         "recent_log" => infallible(alwy_core::logs::recent()),
         "take_share" | "launch_room" => infallible(None::<()>),
         "take_keyboard_content" => infallible(serde_json::json!({ "files": [] })),

@@ -25,13 +25,16 @@ function inYear(year: number, m: number, d: number) {
 }
 
 export interface DateView {
-  /** What the strip says, e.g. "Together · 1 234 days". */
-  text: string;
+  /** What it says, e.g. "Together" and "1 234 days" (apart: a long title may be cut, never when). */
+  title: string;
+  when: string;
   emoji: string;
   /** It's today (an anniversary, the countdown's day): celebrate. */
   isToday: boolean;
   /** Days until it (0 today, negative when past), for picking the most relevant one. */
   daysUntil: number;
+  /** Over for more than a day: only listed on the Dates page. */
+  over: boolean;
 }
 
 const fmt = (n: number) => new Intl.NumberFormat(locale).format(n);
@@ -39,6 +42,7 @@ const fmt = (n: number) => new Intl.NumberFormat(locale).format(n);
 export function describe(c: Countdown, now = today()): DateView {
   const t = dayNumber(now.y, now.m, now.d);
   const { y, m, d } = parse(c.date);
+  const title = c.title;
   const emoji = c.emoji || (c.kind === "since" ? "💞" : "⏳");
   if (c.kind === "until") {
     let target = dayNumber(y, m, d);
@@ -49,7 +53,7 @@ export function describe(c: Countdown, now = today()): DateView {
     const days = target - t;
     const when =
       days === 0 ? tr("today 🎉") : days === 1 ? tr("tomorrow") : days > 0 ? trn(days, "in {n} day", "in {n} days", { n: fmt(days) }) : tr("passed");
-    return { text: `${c.title} · ${when}`, emoji, isToday: days === 0, daysUntil: days };
+    return { title, when, emoji, isToday: days === 0, daysUntil: days, over: days < -1 };
   }
   // "since": days so far; on the yearly anniversary, the years.
   const start = dayNumber(y, m, d);
@@ -57,11 +61,16 @@ export function describe(c: Countdown, now = today()): DateView {
   const anniversary = c.yearly && days > 0 && inYear(now.y, m, d) === t;
   if (anniversary) {
     const years = now.y - y;
-    return { text: `${c.title} · ${trn(years, "{n} year today 🎉", "{n} years today 🎉", { n: fmt(years) })}`, emoji, isToday: true, daysUntil: 0 };
+    return { title, when: trn(years, "{n} year today 🎉", "{n} years today 🎉", { n: fmt(years) }), emoji, isToday: true, daysUntil: 0, over: false };
   }
-  const text = days < 0 ? `${c.title} · ${trn(-days, "in {n} day", "in {n} days", { n: fmt(-days) })}` : `${c.title} · ${trn(days, "{n} day", "{n} days", { n: fmt(days) })}`;
+  const when =
+    days === 0
+      ? tr("starts today")
+      : days < 0
+        ? trn(-days, "in {n} day", "in {n} days", { n: fmt(-days) })
+        : trn(days, "{n} day", "{n} days", { n: fmt(days) });
   // Ordered after upcoming countdowns, but before ones that passed.
-  return { text, emoji, isToday: false, daysUntil: days < 0 ? -days : 10_000 };
+  return { title, when, emoji, isToday: false, daysUntil: days < 0 ? -days : 10_000, over: false };
 }
 
 /** The dates in the order the strip shows them: today's first, then the nearest coming up. */

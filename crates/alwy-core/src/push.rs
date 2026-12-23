@@ -103,6 +103,8 @@ pub struct PushNotification {
     pub body: String,
     /// Sound/vibration, per the push rules (false for "silent" rules).
     pub noisy: bool,
+    /// When the message disappears (ms), if a timer covers it: so does its notification.
+    pub vanishes_at: Option<u64>,
     /// Someone is calling: shown as an incoming call (rings until answered) instead.
     pub call: Option<PushCall>,
     /// The chat's photo (a small JPEG/PNG, base64) for its conversation shortcut and bubble:
@@ -360,6 +362,7 @@ impl crate::Core {
                 sent_at: event.origin_server_ts().get().into(),
                 body: String::new(),
                 noisy: true,
+                vanishes_at: None,
                 call: Some(PushCall {
                     notification_id: event_id.to_string(),
                     caller_name: sender,
@@ -402,6 +405,18 @@ impl crate::Core {
                 .get()
                 .into(),
         };
+        let vanishes_at = match &item.event {
+            NotificationEvent::Timeline(_) => crate::disappearing::known(room_id.as_str())
+                .and_then(|timers| timers.vanishes_at(sent_at)),
+            NotificationEvent::Invite(_) => None,
+        };
+        let now: u64 = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now()
+            .get()
+            .into();
+        if vanishes_at.is_some_and(|at| at <= now) {
+            tracing::info!(%event_id, "push: the message has already disappeared, not shown");
+            return Ok(None);
+        }
         // Shown only once the chat is loaded with this message: a tap then opens it at once.
         // A thread reply never shows in the chat's main timeline: only the chat is loaded.
         let in_thread = matches!(&item.raw_event, RawNotificationEvent::Timeline(raw)
@@ -432,6 +447,7 @@ impl crate::Core {
             sent_at,
             body,
             noisy: item.is_noisy.unwrap_or(true),
+            vanishes_at,
             call: None,
             avatar,
         }))
@@ -566,6 +582,7 @@ impl crate::Core {
             sent_at: sent,
             body: String::new(),
             noisy: true,
+            vanishes_at: None,
             call: Some(PushCall {
                 notification_id: event_id.to_string(),
                 caller_name: name,

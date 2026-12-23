@@ -57,6 +57,12 @@ class ShareStore {
     return ready;
   }
 
+  /** Picked the wrong chat: choose again (its composer gave the text and files back). */
+  again(share: IncomingShare) {
+    this.cancel();
+    this.incoming = share;
+  }
+
   /** The person backed out of "Share to…": drop it and go back to the app they shared from
    * (closes the floating window it may have opened in). */
   dismiss() {

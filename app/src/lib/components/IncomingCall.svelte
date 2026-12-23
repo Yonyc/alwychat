@@ -4,30 +4,50 @@
   import Phone from "@lucide/svelte/icons/phone";
   import PhoneOff from "@lucide/svelte/icons/phone-off";
   import Video from "@lucide/svelte/icons/video";
+  import VideoOff from "@lucide/svelte/icons/video-off";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import BellOff from "@lucide/svelte/icons/bell-off";
   import { call } from "$lib/stores/call.svelte";
-  import { ringActive } from "$lib/backend";
+  import { ringState, touchKeyboard } from "$lib/backend";
   import { untrack } from "svelte";
+  import { onBack } from "$lib/back.svelte";
   import { chatList } from "$lib/stores/chatList.svelte";
+  import { appLock } from "$lib/stores/applock.svelte";
+  import { contextMenu } from "$lib/stores/menu.svelte";
+  import { focusTrap } from "$lib/focusTrap";
+  import { takeKeys } from "$lib/keyGuard";
+  import { toBody } from "$lib/toBody";
   import Avatar from "./Avatar.svelte";
 
   const ring = $derived(call.incoming);
   const room = $derived(ring ? (chatList.rooms.find((r) => r.id === ring.room_id) ?? null) : null);
 
-  /** Hidden into a banner at the top: the app stays usable while it rings. A new ring shows
-   * full screen again. */
-  let small = $state(false);
-  let shownFor: string | null = null;
+  // Hidden into a banner at the top (`call.ringSmall`): the app stays usable while it rings. A
+  // new ring shows full screen again, except during a call or while a message is being written.
+  /** We're in another call: answering ends that one. */
+  const busy = $derived(!!ring && call.active);
+
+  // No key reaches the chat behind, wherever the cursor was. Escape shrinks it to the banner.
+  let screen = $state<HTMLElement>();
+  const covers = $derived(!!call.incoming && (!call.ringSmall || appLock.locked));
   $effect(() => {
-    const id = ring?.notification_id ?? null;
-    if (id !== shownFor) {
-      shownFor = id;
-      small = false;
-    }
+    if (covers) return takeKeys(() => screen, (e) => e.key === "Escape" && !appLock.locked && (call.ringSmall = true), 1);
+  });
+  // A message at the bottom ("Missed call from …", when they try again at once) would cover the
+  // buttons to answer.
+  $effect(() => {
+    if (covers) untrack(() => contextMenu.dismissToast());
+  });
+  // Phones: back does the same, and a keyboard left open would sit over the buttons.
+  const shrinks = $derived(covers && !appLock.locked);
+  $effect(() => {
+    if (shrinks) return onBack(() => (call.ringSmall = true), { escape: false });
+  });
+  $effect(() => {
+    if (covers && touchKeyboard && document.activeElement instanceof HTMLElement) document.activeElement.blur();
   });
 
-  // Stop ringing once the caller hung up or we answered on another device. Asked of the
+  // Stop ringing once the caller hung up or we answered or declined on another device. Asked of the
   // server (whenever the room's call members change here, and every 3 s): the chat list's copy
   // lags, and right after a call it still showed the previous one ending, which stopped the
   // new ring at once (a call back only showed "1 in the call").
@@ -37,8 +57,8 @@
     if (!current || checking) return;
     checking = true;
     try {
-      const on = await ringActive(current.room_id);
-      if (on === false && call.incoming?.notification_id === current.notification_id) call.stopRing();
+      const state = await ringState(current.room_id, current.notification_id);
+      if (state && state !== "ringing" && call.incoming?.notification_id === current.notification_id) call.ringGone(current);
     } catch {
       // Unknown: keep ringing (it ends at its deadline anyway).
     } finally {
@@ -57,28 +77,34 @@
   });
 </script>
 
-{#if ring && small}
-  <div class="banner" role="dialog" aria-label={tr("Incoming call")} transition:fly={{ y: -40, duration: 200 }}>
-    <button class="open" onclick={() => (small = false)} aria-label={tr("Show the call")}>
+{#if ring && call.ringSmall && !appLock.locked}
+  <!-- Over the call screen: dark like it. -->
+  <div class="banner" class:always-dark={busy && !call.minimized} class:busy use:toBody role="dialog" aria-label={tr("Incoming call")} transition:fly={{ y: -40, duration: 200 }}>
+    <button class="open" onclick={() => (call.ringSmall = false)} aria-label={tr("Show the call")}>
       <Avatar name={ring.caller_name} mxc={ring.caller_avatar} size={40} />
       <span class="text">
         <strong>{ring.caller_name}</strong>
         <small>
           {#if room && !room.is_dm}{tr("Calls you into {name}", { name: room.name })}{#if room.in_call.length} · {trn(room.in_call.length, "{n} in the call", "{n} in the call")}{/if}{:else}{ring.video ? tr("Incoming video call") : tr("Incoming call")}{/if}
         </small>
+        {#if busy}<small>{tr("Answering ends your current call")}</small>{/if}
       </span>
     </button>
     {#if !call.ringSilenced}
       <button class="mini quiet" onclick={() => call.silenceRing()} aria-label={tr("Silence")} title={tr("Silence")}><BellOff size={18} /></button>
     {/if}
-    <button class="mini decline" onclick={() => call.decline()} aria-label={tr("Decline")}><PhoneOff size={18} /></button>
-    <button class="mini accept" onclick={() => room && call.accept(room)} disabled={!room} aria-label={tr("Answer")}>
+    <button class="mini decline" onclick={() => call.decline()} aria-label={tr("Decline")} title={tr("Decline")}><PhoneOff size={18} /></button>
+    <button class="mini accept" onclick={() => room && call.accept(room)} disabled={!room} aria-label={busy ? tr("Leave the call and answer") : tr("Answer")} title={busy ? tr("Leave the call and answer") : tr("Answer")}>
       {#if ring.video}<Video size={18} />{:else}<Phone size={18} />{/if}
     </button>
+    {#if ring.video}
+      <button class="unseen" onclick={() => room && call.accept(room, false)} disabled={!room}><VideoOff size={16} />{tr("Answer without video")}</button>
+    {/if}
   </div>
 {:else if ring}
-  <div class="incoming" transition:fade={{ duration: 180 }}>
-    <button class="hide" onclick={() => (small = true)} aria-label={tr("Hide")} title={tr("Hide")}><ChevronDown size={24} /></button>
+  <!-- Also over the app lock: who calls, Answer and Decline, nothing else of the app. -->
+  <div class="incoming always-dark" class:over={appLock.locked} use:toBody use:focusTrap role="alertdialog" aria-modal="true" aria-label={ring.video ? tr("Video call from {name}", { name: ring.caller_name }) : tr("Call from {name}", { name: ring.caller_name })} bind:this={screen} transition:fade={{ duration: 180 }}>
+    {#if !appLock.locked}<button class="hide" onclick={() => (call.ringSmall = true)} aria-label={tr("Hide")} title={tr("Hide")}><ChevronDown size={24} /></button>{/if}
     <div class="who" in:fly={{ y: 20, duration: 260 }}>
       <div class="pulse"><Avatar name={ring.caller_name} mxc={ring.caller_avatar} size={120} /></div>
       <strong>{ring.caller_name}</strong>
@@ -94,18 +120,24 @@
                 <li><Avatar name={m.name} mxc={m.avatar} size={36} /><span>{m.name}</span></li>
               {/each}
             </ul>
-            {#if room.in_call.length > 8}<span class="more">{tr("+{n} more", { n: room.in_call.length - 8 })}</span>{/if}
+            {#if room.in_call.length > 8}<span class="more">{trn(room.in_call.length - 8, "+{n} more", "+{n} more")}</span>{/if}
           </div>
         {/if}
       {:else}
         <span>{ring.video ? tr("Incoming video call") : tr("Incoming call")}</span>
       {/if}
+      {#if busy}<span>{tr("Answering ends your current call")}</span>{/if}
+      {#if ring.video && appLock.locked}<span>{tr("Your camera stays off until you unlock")}</span>{/if}
     </div>
+    <!-- (Locked: the camera stays off anyway, said above.) -->
+    {#if ring.video && !appLock.locked}
+      <button class="unseen" onclick={() => room && call.accept(room, false)} disabled={!room}><VideoOff size={18} />{tr("Answer without video")}</button>
+    {/if}
     <div class="buttons">
-      <button class="decline" onclick={() => call.decline()} aria-label={tr("Decline")}>
+      <button class="decline" onclick={() => call.decline()} aria-label={tr("Decline")} title={tr("Decline")}>
         <PhoneOff size={28} />
       </button>
-      <button class="accept" onclick={() => room && call.accept(room)} disabled={!room} aria-label={tr("Answer")}>
+      <button class="accept" onclick={() => room && call.accept(room)} disabled={!room} aria-label={tr("Answer")} title={tr("Answer")}>
         {#if ring.video}<Video size={28} />{:else}<Phone size={28} />{/if}
       </button>
     </div>
@@ -115,8 +147,8 @@
 <style>
   .hide {
     position: absolute;
-    top: 16px;
-    left: 16px;
+    top: calc(16px + var(--edge-top));
+    left: calc(16px + var(--edge-left));
     display: grid;
     place-items: center;
     width: 44px;
@@ -131,8 +163,10 @@
     position: fixed;
     top: 10px;
     left: 50%;
-    z-index: 70;
+    /* Over a call's full-screen picture (80) and a person's menu (90). */
+    z-index: 95;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     width: min(480px, calc(100% - 20px));
@@ -169,6 +203,9 @@
   .banner .text small {
     color: var(--muted);
   }
+  .banner.busy .text small {
+    white-space: normal;
+  }
   .mini {
     display: grid;
     flex: none;
@@ -180,19 +217,50 @@
     color: white;
     cursor: pointer;
   }
+  /* Answering a video call without being seen: smaller than Decline and Answer. */
+  .unseen {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 40px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 12%, transparent);
+    color: var(--text);
+    font: inherit;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+  .unseen:hover {
+    background: color-mix(in srgb, var(--text) 20%, transparent);
+  }
+  .incoming .unseen {
+    margin: auto 0 32px;
+  }
+  /* On a line of its own under the caller and the round buttons. */
+  .banner .unseen {
+    flex: 1 0 100%;
+  }
   .mini.quiet {
     background: color-mix(in srgb, var(--text) 14%, transparent);
     color: var(--text);
   }
+  /* Above the lock screen. */
+  .incoming.over {
+    z-index: 1001;
+  }
   .incoming {
     position: fixed;
-    inset: 0;
-    z-index: 70;
+    /* Under the phone's bars too (the body stops at them, see app.css). */
+    inset: calc(-1 * var(--edge-top)) calc(-1 * var(--edge-right)) calc(-1 * var(--edge-bottom)) calc(-1 * var(--edge-left));
+    z-index: 95;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: space-between;
-    padding: 18vh 24px 10vh;
+    padding: calc(16vh + var(--edge-top)) 24px calc(8vh + var(--edge-bottom));
     background: radial-gradient(circle at 50% 30%, color-mix(in srgb, var(--accent-a) 35%, var(--bg)), var(--bg) 75%);
   }
   .who {
@@ -200,6 +268,7 @@
     flex-direction: column;
     align-items: center;
     gap: 12px;
+    text-align: center;
   }
   .who strong {
     margin-top: 16px;

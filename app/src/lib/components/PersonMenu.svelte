@@ -1,11 +1,14 @@
 <script lang="ts">
   import { bodySize } from "$lib/layout";
   import { tr } from "$lib/i18n/index.svelte";
+  import { percent } from "$lib/format";
   // Discord-style menu for someone in a call or a voice channel: right-click (or click) on a
   // computer opens it at the pointer, a tap on a phone opens it as a bottom sheet.
   import Copy from "@lucide/svelte/icons/copy";
+  import Flag from "@lucide/svelte/icons/flag";
   import Headphones from "@lucide/svelte/icons/headphones";
   import HeadphoneOff from "@lucide/svelte/icons/headphone-off";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
   import MessageCircle from "@lucide/svelte/icons/message-circle";
   import Mic from "@lucide/svelte/icons/mic";
   import MicOff from "@lucide/svelte/icons/mic-off";
@@ -16,8 +19,10 @@
   import { openDm } from "$lib/backend";
   import { onBack } from "$lib/back.svelte";
   import { call } from "$lib/stores/call.svelte";
+  import { contextMenu } from "$lib/stores/menu.svelte";
   import { nav } from "$lib/stores/nav.svelte";
   import Avatar from "./Avatar.svelte";
+  import { friendlyError } from "$lib/errors";
 
   const menu = $derived(call.menu!);
   const person = $derived(menu.person);
@@ -52,8 +57,13 @@
       close();
       nav.openChat(roomId);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
     }
+  }
+
+  function report() {
+    contextMenu.reporting = { userId: person.userId, name: person.name, roomId: call.roomId };
+    close();
   }
 
   function copyId() {
@@ -80,6 +90,7 @@
   bind:this={box}
   class="menu"
   class:sheet={menu.sheet}
+  class:always-dark={call.active && !call.minimized}
   style:left={menu.sheet ? null : `${left}px`}
   style:top={menu.sheet ? null : `${top}px`}
   role="menu"
@@ -97,6 +108,9 @@
     </span>
   </div>
 
+  {#if person.showBig}
+    <button role="menuitem" onclick={() => (person.showBig?.(), close())}><Maximize2 size={18} />{tr("Show big")}</button>
+  {/if}
   <button role="menuitem" onclick={showProfile}><UserRound size={18} />{tr("Profile")}</button>
   {#if !person.isMe}
     <button role="menuitem" onclick={message}><MessageCircle size={18} />{tr("Message")}</button>
@@ -105,9 +119,11 @@
   {#if person.live}
     <hr />
     {#if person.isMe}
-      <button role="menuitemcheckbox" aria-checked={!call.micOn} onclick={() => call.toggleMic()}>
-        {#if call.micOn}<Mic size={18} />{tr("Mute")}{:else}<MicOff size={18} />{tr("Unmute")}{/if}
-      </button>
+      {#if !call.prefs.pushToTalk}
+        <button role="menuitemcheckbox" aria-checked={!call.micOn} onclick={() => call.toggleMic()}>
+          {#if call.micOn}<Mic size={18} />{tr("Mute")}{:else}<MicOff size={18} />{tr("Unmute")}{/if}
+        </button>
+      {/if}
       <button role="menuitemcheckbox" aria-checked={call.deafened} onclick={() => call.toggleDeafen()}>
         {#if call.deafened}<HeadphoneOff size={18} />{tr("Undeafen")}{:else}<Headphones size={18} />{tr("Deafen")}{/if}
       </button>
@@ -117,7 +133,7 @@
         {#if mutedForMe}<span class="check" aria-hidden="true"></span>{/if}
       </button>
       <div class="volume">
-        <span class="label"><Volume2 size={18} />{tr("User volume")} <b>{mutedForMe ? 0 : volume}%</b></span>
+        <span class="label"><Volume2 size={18} />{tr("User volume")} <b>{percent(mutedForMe ? 0 : volume / 100)}</b></span>
         <input
           type="range"
           min="0"
@@ -133,13 +149,15 @@
 
   <hr />
   <button role="menuitem" onclick={copyId}><Copy size={18} />{copied ? tr("Copied") : tr("Copy user ID")}</button>
+  {#if !person.isMe}<button role="menuitem" class="danger" onclick={report}><Flag size={18} />{tr("Report…")}</button>{/if}
   {#if error}<p class="error">{error}</p>{/if}
 </div>
 
 <style>
   .catcher {
     position: fixed;
-    inset: 0;
+    /* Under the phone's bars too (the body stops at them, see app.css). */
+    inset: calc(-1 * var(--edge-top)) calc(-1 * var(--edge-right)) calc(-1 * var(--edge-bottom)) calc(-1 * var(--edge-left));
     /* Above a call's full-screen picture (80) and its floating controls (81). */
     z-index: 90;
   }
@@ -161,10 +179,10 @@
   }
   .menu.sheet {
     left: 50%;
-    bottom: 0;
+    bottom: calc(-1 * var(--edge-bottom));
     width: min(520px, 100%);
-    padding: 8px 12px calc(16px + var(--safe-bottom));
-    border: none;
+    padding: 8px 12px calc(16px + var(--safe-bottom) + var(--edge-bottom));
+    border-width: 1px 0 0;
     border-radius: 22px 22px 0 0;
     background: var(--surface);
     box-shadow: 0 -12px 40px rgb(0 0 0 / 0.4);
@@ -261,7 +279,7 @@
     width: 100%;
     height: 28px;
     margin: 0;
-    accent-color: var(--accent);
+    accent-color: var(--accent-a);
     touch-action: none;
     cursor: pointer;
   }

@@ -1,6 +1,7 @@
 // Pick a photo for an avatar (ours, a chat's or a space's): the system picker on Android, a
 // file input elsewhere; resized to a square-ish JPEG small enough to travel base64 over IPC.
 import { discardPicked, isAndroid, pickFiles } from "$lib/backend";
+import { tr } from "$lib/i18n/index.svelte";
 import { pickedMediaUrl } from "$lib/media";
 import { mount, unmount } from "svelte";
 import ImageCropper, { type Crop } from "$lib/components/ImageCropper.svelte";
@@ -35,6 +36,17 @@ async function pickBlob(): Promise<Blob | null> {
   });
 }
 
+/** The picked file's pixels; throws a text for people when it isn't a picture we can read. */
+async function decode(blob: Blob): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(blob, { imageOrientation: "from-image" });
+  } catch (e) {
+    console.warn("picked image", blob.type, e);
+    // The text itself, not an Error: callers show it as it is.
+    throw tr("AlwyChat can't open this file as a picture. Try a JPEG or PNG.");
+  }
+}
+
 /** Let the person move and zoom the photo inside a frame of `aspect`; null when cancelled. */
 function cropImage(blob: Blob, bitmap: ImageBitmap, aspect: number, round: boolean): Promise<Crop | null> {
   const url = URL.createObjectURL(blob);
@@ -67,7 +79,7 @@ async function jpegBase64(canvas: HTMLCanvasElement, quality: number): Promise<P
 async function pickCropped(width: number, height: number, round: boolean, quality: number): Promise<PickedImage | null> {
   const blob = await pickBlob();
   if (!blob) return null;
-  const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+  const bitmap = await decode(blob);
   try {
     const crop = await cropImage(blob, bitmap, width / height, round);
     if (!crop) return null;
@@ -91,6 +103,26 @@ export const pickImage = (max = AVATAR_MAX, round = true) => pickCropped(max, ma
 
 /** A wide banner (3:1, the part chosen in the cropper, 1500×500 JPEG); null when cancelled. */
 export const pickBanner = () => pickCropped(1500, 500, false, 0.85);
+
+/** A chat background: the whole photo (each screen shows the part that fits it, phones and
+ * computers alike), its longest side at most 1920 px; null when cancelled. */
+export async function pickWallpaper(max = 1920): Promise<PickedImage | null> {
+  const blob = await pickBlob();
+  if (!blob) return null;
+  const bitmap = await decode(blob);
+  try {
+    const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext("2d")!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return await jpegBase64(canvas, 0.85);
+  } finally {
+    bitmap.close();
+  }
+}
 
 export interface PickedEmote {
   /** Base64 image, for `uploadEmote`. */
@@ -120,7 +152,7 @@ const GIF_KEEP = 1024 * 1024;
 export async function pickEmoteImage(max: number): Promise<PickedEmote | null> {
   const blob = await pickBlob();
   if (!blob) return null;
-  const bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+  const bitmap = await decode(blob);
   const { width, height } = bitmap;
   if (blob.type === "image/gif" && blob.size <= GIF_KEEP) {
     bitmap.close();

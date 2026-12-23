@@ -61,6 +61,6 @@
   }
   .volume input {
     width: 110px;
-    accent-color: var(--accent);
+    accent-color: var(--accent-a);
   }
 </style>

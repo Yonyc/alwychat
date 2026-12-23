@@ -2,6 +2,8 @@ import {
   getSettings,
   hasBackend,
   isAndroid,
+  isIOS,
+  isTauri,
   setSecureScreen,
   setSettings,
   setSystemBars,
@@ -55,19 +57,20 @@ class Prefs {
     const chosen: AppTheme = this.settings?.app_theme ?? "system";
     const theme = chosen === "system" ? (this.#dark.matches ? "dark" : "light") : chosen;
     document.documentElement.dataset.theme = theme;
-    if (isAndroid) {
+    if (isAndroid || (isIOS && isTauri)) {
       const background = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
       // A themed chat's dark scenery under the bars: light icons.
-      setSystemBars(theme === "light" && !this.#darkBars, background).catch(() => {});
+      setSystemBars(theme === "light" && !this.#darkBars.size, background).catch(() => {});
     }
   }
 
-  #darkBars = false;
-  /** Android: something dark fills the screen under the status and navigation bars (a chat's
-   *  scenery): their icons turn light whatever the app theme. */
-  setDarkBars(dark: boolean) {
-    if (dark === this.#darkBars) return;
-    this.#darkBars = dark;
+  #darkBars = new Set<"chats" | "viewer">();
+  /** Phones: something dark fills the screen under the status and navigation bars (a chat's
+   *  scenery, a call, a photo): their icons turn light whatever the app theme. */
+  setDarkBars(dark: boolean, who: "chats" | "viewer" = "chats") {
+    if (dark === this.#darkBars.has(who)) return;
+    if (dark) this.#darkBars.add(who);
+    else this.#darkBars.delete(who);
     this.#applyTheme();
   }
 }

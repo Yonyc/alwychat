@@ -160,6 +160,13 @@ class Spaces {
     return this.#spacesOf.get(roomId) ?? [];
   }
 
+  /** The name of the space(s) a chat is in, to tell two "general" apart ("" = none). */
+  placeOf(roomId: string): string {
+    return this.spacesOf(roomId)
+      .flatMap((id) => this.list.find((s) => s.id === id)?.name ?? [])
+      .join(", ");
+  }
+
   /** Whether a chat is listed under "Chats". People (1:1 chats) always are. */
   inChats(room: RoomSummary): boolean {
     const spaces = this.spacesOf(room.id);
@@ -210,9 +217,11 @@ class Spaces {
     });
   }
 
-  setSpace(spaceId: string, show: boolean) {
+  /** null: follow the general setting. */
+  setSpace(spaceId: string, show: boolean | null) {
     return this.update((p) => {
-      p.spaces[spaceId] = show;
+      if (show === null) delete p.spaces[spaceId];
+      else p.spaces[spaceId] = show;
     });
   }
 

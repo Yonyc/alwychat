@@ -90,7 +90,7 @@ object Bubbles {
     val manager = context.getSystemService(NotificationManager::class.java) ?: return null
     if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return null
     manager.createNotificationChannel(
-      android.app.NotificationChannel(PushService.CHANNEL, "Messages", NotificationManager.IMPORTANCE_HIGH),
+      android.app.NotificationChannel(PushService.CHANNEL, PushService.label(context, "channel_messages", "Messages"), NotificationManager.IMPORTANCE_HIGH),
     )
     val name = "AlwyChat"
     val shortcutId = shortcut(context, PROBE, name, null, false) ?: return null

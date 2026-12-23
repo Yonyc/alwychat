@@ -42,10 +42,10 @@ const CALL_NOTIFY: &str = "org.matrix.msc4075.call.notify";
 /// "Declined" (MSC4310), relating to the notification.
 const RTC_DECLINE: &str = "org.matrix.msc4310.rtc.decline";
 const RTC_DECLINE_STABLE: &str = "m.rtc.decline";
-/// How long a ring lasts if nobody answers.
-const RING_LIFETIME: Duration = Duration::from_secs(30);
+/// How long our rings last if nobody answers (the UI's own limit is the same).
+pub(crate) const RING_LIFETIME: Duration = Duration::from_secs(60);
 /// The longest a ring from someone else is allowed to last.
-const MAX_RING_LIFETIME: Duration = Duration::from_secs(120);
+pub(crate) const MAX_RING_LIFETIME: Duration = Duration::from_secs(120);
 
 /// Incoming ring or the answer to ours, for the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +85,21 @@ pub enum CallSignal {
         device_id: Option<String>,
         emoji: String,
     },
+}
+
+/// Where a ring stands (see `ring_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingState {
+    /// The caller is still in the call.
+    Ringing,
+    /// One of our devices is in the call.
+    Answered,
+    /// Declined by us, here or on another device.
+    Declined,
+    /// The caller left and none of our devices is in it: missed (or the call was answered
+    /// elsewhere and is already finished).
+    Over,
 }
 
 /// Element Call's in-call reaction event.
@@ -183,6 +198,9 @@ pub struct CallConnection {
     pub encrypted: bool,
     /// We rang the other person (a 1:1 call nobody else was in, by the server): "Calling…".
     pub rang: bool,
+    /// Someone else was already in the call when we joined (by the server). If not, we started
+    /// it: the UI then rings a group (`ring_everyone`; joining never does).
+    pub others_in_call: bool,
 }
 
 /// The call we're in (one at a time).
@@ -314,7 +332,7 @@ impl crate::Core {
         };
         let rang = !others_in_call && room.is_direct().await.unwrap_or(false);
         if rang {
-            ring(&room, &member_event, video, None).await;
+            ring(&room, &member_event, video, &[]).await;
         }
         let heartbeat = crate::rt::spawn(heartbeat(
             room.clone(),
@@ -344,6 +362,7 @@ impl crate::Core {
             jwt: sfu.jwt,
             encrypted,
             rang,
+            others_in_call,
         })
     }
 
@@ -384,6 +403,7 @@ impl crate::Core {
         let content = json!({
             "m.relates_to": { "rel_type": "m.reference", "event_id": notification_id },
         });
+        DECLINED.lock().unwrap().insert(notification_id.to_owned());
         room.send_raw(RTC_DECLINE, content).await?;
         Ok(())
     }
@@ -399,10 +419,47 @@ impl crate::Core {
                 .ok_or_else(|| Error::Call("not in a call".into()))?;
             (call.room.clone(), call.member_event.clone(), call.video)
         };
-        if !ring(&room, &member_event, video, Some(&user)).await {
+        if !ring(&room, &member_event, video, &[user]).await {
             return Err(Error::Call("couldn't ring".into()));
         }
         Ok(())
+    }
+
+    /// Ring everyone in the group whose call we're in, except ourselves, those already in it
+    /// and `except` (people who declined, when ringing again). One event naming them all, so it
+    /// needs no right to mention the whole group, and each answers or declines for themselves.
+    /// Returns who was rung: nobody in a voice channel (people drop in there).
+    pub async fn ring_everyone(&self, except: &[String]) -> Result<Vec<String>> {
+        let (room, member_event, video) = {
+            let call = self.call.lock().await;
+            let call = call
+                .as_ref()
+                .ok_or_else(|| Error::Call("not in a call".into()))?;
+            (call.room.clone(), call.member_event.clone(), call.video)
+        };
+        if crate::rooms::is_voice_type(room.room_type().as_ref()) {
+            return Ok(Vec::new());
+        }
+        let members = crate::offline::members(&room, matrix_sdk::RoomMemberships::JOIN).await?;
+        let in_call = match call_senders_on_server(&room).await {
+            Some(senders) => senders,
+            None => room.active_room_call_participants(),
+        };
+        let people = people_to_ring(
+            members.iter().map(|m| m.user_id()),
+            room.own_user_id(),
+            &in_call,
+            except,
+        );
+        // Nobody left to ring. (An empty list would mean "everyone" to `ring`.)
+        if people.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !ring(&room, &member_event, video, &people).await {
+            return Err(Error::Call("couldn't ring".into()));
+        }
+        info!(room = %room.room_id(), people = people.len(), "rang the group");
+        Ok(people.iter().map(ToString::to_string).collect())
     }
 
     /// When the call in this chat began, as far as its current members tell (ms since epoch):
@@ -436,13 +493,30 @@ impl crate::Core {
     /// up) or one of our own devices joined it (answered elsewhere); None if the server can't be
     /// asked (keep ringing).
     pub async fn ring_still_on(&self, room_id: &str) -> Option<bool> {
+        Some(self.ring_state(room_id, None).await? == RingState::Ringing)
+    }
+
+    /// What became of a ring in `room_id`, by the server's call members, so "Missed call" isn't
+    /// said of one we answered or declined on another device (`notification_id`: the ring, to
+    /// know if it was declined). None: the server can't be asked.
+    pub async fn ring_state(
+        &self,
+        room_id: &str,
+        notification_id: Option<&str>,
+    ) -> Option<RingState> {
+        if notification_id.is_some_and(|id| DECLINED.lock().unwrap().contains(id)) {
+            return Some(RingState::Declined);
+        }
         let room = self.room(room_id).ok()?;
         let own = room.client().user_id()?.to_owned();
         let senders = call_senders_on_server(&room).await?;
-        if senders.contains(&own) {
-            return Some(false);
-        }
-        Some(!senders.is_empty())
+        Some(if senders.contains(&own) {
+            RingState::Answered
+        } else if senders.is_empty() {
+            RingState::Over
+        } else {
+            RingState::Ringing
+        })
     }
 
     /// Raise or lower our hand in the call we're in (Element Call's format, so its users see
@@ -528,26 +602,44 @@ async fn call_senders_on_server(room: &Room) -> Option<Vec<OwnedUserId>> {
     Some(senders)
 }
 
-/// Ring the other side (MSC4075 `rtc.notification`): everyone in the room, or only `target`
-/// (its mention also makes the homeserver push it to them). Best effort: the call still works.
+/// Who a group call rings: every member but us (`own`), those already in the call and `except`.
+fn people_to_ring<'a>(
+    members: impl Iterator<Item = &'a UserId>,
+    own: &UserId,
+    in_call: &[OwnedUserId],
+    except: &[String],
+) -> Vec<OwnedUserId> {
+    members
+        .filter(|u| {
+            *u != own && !in_call.iter().any(|p| p == u) && !except.iter().any(|e| e == u.as_str())
+        })
+        .map(ToOwned::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Who a ring is for, as its `m.mentions`: the people named, or the whole room if none are.
+fn ring_mentions(people: &[OwnedUserId]) -> serde_json::Value {
+    json!({ "user_ids": people, "room": people.is_empty() })
+}
+
+/// Ring the other side (MSC4075 `rtc.notification`): only `people` (naming them also makes the
+/// homeserver push it to them), or everyone in the room if empty. Best effort: the call still works.
 /// True if the ring went out.
 async fn ring(
     room: &Room,
     member_event: &matrix_sdk::ruma::EventId,
     video: bool,
-    target: Option<&UserId>,
+    people: &[OwnedUserId],
 ) -> bool {
     let now = matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now();
     let intent = if video { "video" } else { "audio" };
-    let mentions = match target {
-        Some(user) => json!({ "user_ids": [user], "room": false }),
-        None => json!({ "user_ids": [], "room": true }),
-    };
     let notification = json!({
         "notification_type": "ring",
         "sender_ts": now,
         "lifetime": RING_LIFETIME.as_millis() as u64,
-        "m.mentions": mentions,
+        "m.mentions": ring_mentions(people),
         "m.relates_to": { "rel_type": "m.reference", "event_id": member_event },
         "m.call.intent": intent,
     });
@@ -647,6 +739,21 @@ struct Mentions {
     room: bool,
 }
 
+impl Mentions {
+    /// A ring with these mentions is for `user`: named, or nobody is named in particular.
+    fn includes(&self, user: &UserId) -> bool {
+        self.room || self.user_ids.is_empty() || self.user_ids.iter().any(|u| u == user)
+    }
+}
+
+/// Whether a ring's content (`m.mentions`) is for `user`, not only for others.
+pub(crate) fn rings_for(content: &serde_json::Value, user: &UserId) -> bool {
+    content
+        .get("m.mentions")
+        .and_then(|m| serde_json::from_value::<Mentions>(m.clone()).ok())
+        .is_none_or(|m| m.includes(user))
+}
+
 #[derive(Deserialize)]
 struct NotificationContent {
     #[serde(rename = "m.mentions", default)]
@@ -676,6 +783,10 @@ struct Reference {
 
 /// Rings sent by this device: a decline relating to one of them is for us.
 static OUR_RINGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Rings we declined, here or on another device of ours (seen in this run).
+static DECLINED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Watch for rings and declines (called once per signed-in client).
@@ -834,8 +945,12 @@ async fn call_signal(
                 emoji,
             })
         }
-        RTC_DECLINE | RTC_DECLINE_STABLE if !own => {
+        RTC_DECLINE | RTC_DECLINE_STABLE => {
             let content: DeclineContent = event.get_field("content").ok()??;
+            if own {
+                DECLINED.lock().unwrap().insert(content.relates_to.event_id);
+                return None;
+            }
             OUR_RINGS
                 .lock()
                 .unwrap()
@@ -872,7 +987,7 @@ fn joined_at(content: &serde_json::Value, sent: u64, now: u64) -> Option<u64> {
 
 /// A call membership's content means "in the call": the per-device form (non-empty), or the
 /// older list form with at least one entry.
-fn in_call(content: &serde_json::Value) -> bool {
+pub(crate) fn in_call(content: &serde_json::Value) -> bool {
     match content.get("memberships") {
         Some(list) => list.as_array().is_some_and(|l| !l.is_empty()),
         None => content.as_object().is_some_and(|o| !o.is_empty()),
@@ -897,11 +1012,7 @@ pub(crate) fn fresh_ring(
     if content.notification_type.or(content.notify_type)? != "ring" {
         return None;
     }
-    if let Some(m) = &content.mentions
-        && !m.room
-        && !m.user_ids.is_empty()
-        && !m.user_ids.iter().any(|u| u == own)
-    {
+    if content.mentions.as_ref().is_some_and(|m| !m.includes(own)) {
         return None;
     }
     let sent = event
@@ -1209,6 +1320,48 @@ mod tests {
         let unnamed =
             serde_json::json!({ "notify_type": "ring", "lifetime": 30_000, "m.mentions": {} });
         assert!(fresh_ring(&event("org.matrix.msc4075.call.notify", t, unnamed)).is_some());
+    }
+
+    /// A group call: one ring naming everyone who isn't in the call yet.
+    #[test]
+    fn ringing_a_group() {
+        use matrix_sdk::ruma::{OwnedUserId, user_id};
+        let members = [
+            user_id!("@zoe:x"),
+            user_id!("@me:x"),
+            user_id!("@hugo:x"),
+            user_id!("@lea:x"),
+            user_id!("@hugo:x"),
+        ];
+        let own = user_id!("@me:x");
+        let in_call: Vec<OwnedUserId> = vec![own.to_owned(), user_id!("@lea:x").to_owned()];
+        let people = super::people_to_ring(members.into_iter(), own, &in_call, &[]);
+        assert_eq!(people, [user_id!("@hugo:x"), user_id!("@zoe:x")]);
+        // Ringing again leaves out who declined.
+        let declined = ["@zoe:x".to_owned()];
+        assert_eq!(
+            super::people_to_ring(members.into_iter(), own, &in_call, &declined),
+            [user_id!("@hugo:x")]
+        );
+        // We're alone in the group.
+        assert!(super::people_to_ring([own].into_iter(), own, &[], &[]).is_empty());
+
+        // Only those named ring; and it lasts as long as it says.
+        let t = now() - 1_000;
+        let content = serde_json::json!({ "notification_type": "ring",
+            "lifetime": super::RING_LIFETIME.as_millis() as u64,
+            "m.mentions": super::ring_mentions(&people) });
+        let ring = event("org.matrix.msc4075.rtc.notification", t, content.clone());
+        for named in &people {
+            assert_eq!(super::fresh_ring(&ring, named), Some((false, t + 60_000)));
+            assert!(super::rings_for(&content, named));
+        }
+        let lea = user_id!("@lea:x");
+        assert_eq!(super::fresh_ring(&ring, lea), None);
+        assert!(!super::rings_for(&content, lea));
+        // Nobody named (a 1:1 call): it's for whoever is there.
+        let all = serde_json::json!({ "m.mentions": super::ring_mentions(&[]) });
+        assert!(super::rings_for(&all, lea) && super::rings_for(&serde_json::json!({}), lea));
     }
 
     #[test]

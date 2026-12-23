@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tr } from "$lib/i18n/index.svelte";
   import { untrack } from "svelte";
+  import { friendlyError } from "$lib/errors";
   import Camera from "@lucide/svelte/icons/camera";
   import { pickImage } from "$lib/pickImage";
   import Avatar from "./Avatar.svelte";
@@ -13,17 +14,23 @@
     name,
     mxc,
     square = false,
+    saved = false,
     disabled = false,
+    initial = null,
     onPicked,
   }: {
     name: string;
     mxc: string | null;
     square?: boolean;
+    /** Our saved messages: the bookmark, not initials. */
+    saved?: boolean;
     disabled?: boolean;
+    /** A photo picked earlier and not saved yet (base64 JPEG). */
+    initial?: string | null;
     onPicked: (data: string) => Promise<void> | void;
   } = $props();
 
-  let preview = $state<string | null>(null);
+  let preview = $state<string | null>(untrack(() => (initial ? `data:image/jpeg;base64,${initial}` : null)));
   // The photo changed (the picked one arrived from the server, or it was removed): show that,
   // not the preview of an earlier pick.
   let shownMxc = untrack(() => mxc);
@@ -44,7 +51,7 @@
       busy = true;
       await onPicked(image.data);
     } catch (e) {
-      error = String(e);
+      error = friendlyError(e);
       preview = null;
     } finally {
       busy = false;
@@ -57,11 +64,11 @@
     {#if preview}
       <img src={preview} alt="" />
     {:else}
-      <Avatar {name} {mxc} size={96} {square} />
+      <Avatar {name} {mxc} size={96} {square} {saved} />
     {/if}
     {#if !disabled}<span class="badge"><Camera size={16} /></span>{/if}
   </button>
-  {#if error}<p class="m-error">{error}</p>{/if}
+  {#if error}<p class="m-error" role="alert">{error}</p>{/if}
 </div>
 
 <style>
