@@ -50,14 +50,18 @@ opt-level = 2
 # No debug info for dependencies: it made target/ grow past 30 GB.
 debug = false
 
+# This PC's own app (scripts/install-desktop.sh): optimised, but no LTO and incremental, so a
+# change rebuilds only the crates it touches (minutes → well under a minute after the first).
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # The web version's WebAssembly: downloaded on every visit, so built for size.
 [profile.web]
 inherits = "release"
 opt-level = "z"
-
-# Video frames of native calls are encoded on every frame: keep it fast in dev builds too.
-[profile.dev.package.jpeg-encoder]
-opt-level = 3
 
 # webrtc-sys with one addition (per-track playback volume), see vendor/webrtc-sys/ALWYCHAT-PATCH.md.
 [patch.crates-io]

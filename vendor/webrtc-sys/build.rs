@@ -82,6 +82,7 @@ fn main() {
         "src/rtc_error.cpp",
         "src/webrtc.cpp",
         "src/video_frame.cpp",
+        "src/jpeg.cpp",
         "src/video_frame_buffer.cpp",
         "src/dmabuf_video_frame_buffer.cpp",
         "src/encoded_video_frame_buffer.cpp",

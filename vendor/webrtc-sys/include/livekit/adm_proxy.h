@@ -16,9 +16,12 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "api/environment/environment.h"
 #include "api/scoped_refptr.h"
@@ -30,6 +33,132 @@
 #include "rtc_base/thread_annotations.h"
 
 namespace livekit_ffi {
+
+// ALWYCHAT-PATCH: a mic on one side of a stereo input (audio interfaces such as the Behringer
+// UMC22 put input 1 on the left channel only) was sent left-only and, mixed down, at half its
+// level. When one channel has stayed silent while the other carried sound, the live channel is
+// copied to both before WebRTC sees the frame. Also applies the "Microphone volume" gain.
+class OneSidedMicFix : public webrtc::AudioTransport {
+ public:
+  void set_inner(webrtc::AudioTransport* inner) { inner_.store(inner); }
+
+  int32_t RecordedDataIsAvailable(const void* samples, size_t n_samples, size_t bytes_per_sample,
+                                  size_t channels, uint32_t rate, uint32_t delay_ms,
+                                  int32_t drift, uint32_t mic_level, bool key_pressed,
+                                  uint32_t& new_mic_level) override {
+    webrtc::AudioTransport* inner = inner_.load();
+    if (!inner) return 0;
+    const void* data = Fix(samples, n_samples, bytes_per_sample, channels);
+    return inner->RecordedDataIsAvailable(data, n_samples, bytes_per_sample, channels, rate,
+                                           delay_ms, drift, mic_level, key_pressed,
+                                           new_mic_level);
+  }
+  int32_t RecordedDataIsAvailable(const void* samples, size_t n_samples, size_t bytes_per_sample,
+                                  size_t channels, uint32_t rate, uint32_t delay_ms,
+                                  int32_t drift, uint32_t mic_level, bool key_pressed,
+                                  uint32_t& new_mic_level,
+                                  std::optional<int64_t> capture_time_ns) override {
+    webrtc::AudioTransport* inner = inner_.load();
+    if (!inner) return 0;
+    const void* data = Fix(samples, n_samples, bytes_per_sample, channels);
+    return inner->RecordedDataIsAvailable(data, n_samples, bytes_per_sample, channels, rate,
+                                           delay_ms, drift, mic_level, key_pressed,
+                                           new_mic_level, capture_time_ns);
+  }
+  int32_t NeedMorePlayData(size_t n_samples, size_t bytes_per_sample, size_t channels,
+                           uint32_t rate, void* samples, size_t& n_samples_out,
+                           int64_t* elapsed_time_ms, int64_t* ntp_time_ms) override {
+    webrtc::AudioTransport* inner = inner_.load();
+    if (!inner) {
+      n_samples_out = 0;
+      return 0;
+    }
+    return inner->NeedMorePlayData(n_samples, bytes_per_sample, channels, rate, samples,
+                                    n_samples_out, elapsed_time_ms, ntp_time_ms);
+  }
+  void PullRenderData(int bits, int rate, size_t channels, size_t frames, void* data,
+                      int64_t* elapsed_time_ms, int64_t* ntp_time_ms) override {
+    if (webrtc::AudioTransport* inner = inner_.load())
+      inner->PullRenderData(bits, rate, channels, frames, data, elapsed_time_ms, ntp_time_ms);
+  }
+
+ private:
+  // Peak level per channel over the frame; a channel is "silent" when its slowly decaying peak
+  // stays under 1/300 of the other's (about -50 dB) while the other has real sound.
+  const void* Fix(const void* samples, size_t n_samples, size_t bytes_per_sample,
+                  size_t channels) {
+    if (!samples || n_samples == 0 || bytes_per_sample != 2 * channels ||
+        (channels != 1 && channels != 2))
+      return samples;
+    const int16_t* in = static_cast<const int16_t*>(samples);
+    const float gain = mic_gain.load(std::memory_order_relaxed);
+    if (channels == 2) Decide(in, n_samples);
+    if (live_ < 0 || channels == 1) {
+      if (gain == 1.f) return samples;
+      buffer_.resize(n_samples * channels);
+      for (size_t i = 0; i < n_samples * channels; ++i) buffer_[i] = Scale(in[i], gain);
+      return buffer_.data();
+    }
+    buffer_.resize(n_samples * 2);
+    for (size_t i = 0; i < n_samples; ++i) {
+      int16_t v = Scale(in[i * 2 + live_], gain);
+      buffer_[i * 2] = v;
+      buffer_[i * 2 + 1] = v;
+    }
+    return buffer_.data();
+  }
+
+  static int16_t Scale(int16_t v, float gain) {
+    if (gain == 1.f) return v;
+    float s = v * gain;
+    return static_cast<int16_t>(s > 32767.f ? 32767.f : s < -32768.f ? -32768.f : s);
+  }
+
+  // Peak level per channel over the frame; a channel is "silent" when its slowly decaying peak
+  // stays under 1/300 of the other's (about -50 dB) while the other has real sound.
+  void Decide(const int16_t* in, size_t n_samples) {
+    int peak[2] = {0, 0};
+    for (size_t i = 0; i < n_samples; ++i) {
+      for (int c = 0; c < 2; ++c) {
+        int v = in[i * 2 + c];
+        if (v < 0) v = -v;
+        if (v > peak[c]) peak[c] = v;
+      }
+    }
+    for (int c = 0; c < 2; ++c) {
+      // Instant rise, slow fall (~3 s at 10 ms frames).
+      held_[c] = peak[c] > held_[c] ? peak[c] : held_[c] * 0.9985f;
+    }
+    // -1 = both channels carry sound (real stereo), 0/1 = only that one does,
+    // nothing decided while it's quiet (the last decision stays through pauses).
+    int seen = -2;
+    if (held_[0] > 300.f && held_[1] * 300.f < held_[0]) seen = 0;
+    else if (held_[1] > 300.f && held_[0] * 300.f < held_[1]) seen = 1;
+    else if (held_[0] > 300.f && held_[1] > 300.f) seen = -1;
+    if (seen == -2) return;
+    // Switch only after the same state for ~1 s.
+    if (seen != candidate_) {
+      candidate_ = seen;
+      steady_ = 0;
+    } else if (steady_ < 100) {
+      ++steady_;
+    } else {
+      live_ = seen;
+    }
+  }
+
+ public:
+  // ALWYCHAT-PATCH: "Microphone volume" (1 = unchanged), set by set_mic_gain (audio_track.cpp).
+  static inline std::atomic<float> mic_gain{1.f};
+
+ private:
+  std::atomic<webrtc::AudioTransport*> inner_{nullptr};
+  float held_[2] = {0.f, 0.f};
+  int candidate_ = -2;
+  int steady_ = 0;
+  int live_ = -1;
+  std::vector<int16_t> buffer_;
+};
 
 /// ADM Proxy that manages synthetic and platform audio modes.
 ///
@@ -298,6 +427,8 @@ class AdmProxy : public webrtc::AudioDeviceModule {
   // Audio transport callback (registered by WebRTC)
   webrtc::AudioTransport* audio_transport_ RTC_GUARDED_BY(worker_thread_) =
       nullptr;
+  // ALWYCHAT-PATCH: what the platform ADM calls instead of audio_transport_ (see OneSidedMicFix).
+  OneSidedMicFix mic_fix_;
 
   // State tracking
   bool playing_ RTC_GUARDED_BY(worker_thread_) = false;

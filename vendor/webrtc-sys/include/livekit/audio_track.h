@@ -47,6 +47,7 @@ namespace livekit_ffi {
 
 // AlwyChat patch (see audio_track.cpp).
 bool set_audio_track_volume(rust::Str id, double volume);
+void set_mic_gain(double gain);
 
 class AudioTrack : public MediaStreamTrack {
  private:

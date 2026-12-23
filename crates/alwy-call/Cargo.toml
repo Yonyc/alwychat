@@ -12,8 +12,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures-util.workspace = true
 # Our patched copy (vendor/webrtc-sys): per-track playback volume for per-person volume.
 webrtc-sys = "=0.3.52"
-# Video frames for the UI: fast pure-Rust JPEG.
-jpeg-encoder = "0.7"
 serde.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
@@ -22,8 +20,22 @@ v4l = "0.14"
 # Screen share sound (Linux): other apps' audio through PulseAudio / pipewire-pulse.
 libpulse-binding = "2"
 
+[features]
+# Measuring calls (examples/bench.rs): reach into a running call.
+bench = []
+
+[[example]]
+name = "jpeg"
+required-features = ["bench"]
+
+[[example]]
+name = "bench"
+required-features = ["bench"]
+
 [lints]
 workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
+serde_json.workspace = true
+tracing-subscriber.workspace = true

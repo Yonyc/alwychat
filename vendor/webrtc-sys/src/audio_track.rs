@@ -47,6 +47,9 @@ pub mod ffi {
         /// AlwyChat patch: playback volume (0–10, 1 = unchanged) of the live audio track with
         /// this id; false if there is none.
         fn set_audio_track_volume(id: &str, volume: f64) -> bool;
+        /// AlwyChat patch: gain on the platform microphone (1 = unchanged), applied before
+        /// WebRTC's processing.
+        fn set_mic_gain(gain: f64);
         fn new_native_audio_sink(
             observer: Box<AudioSinkWrapper>,
             sample_rate: i32,

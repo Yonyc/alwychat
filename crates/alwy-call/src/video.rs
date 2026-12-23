@@ -61,6 +61,33 @@ pub struct View {
 
 pub fn set_views(views: std::collections::HashMap<String, View>) {
     *VIEWS.lock().unwrap() = Some(views);
+    VIEWS_CHANGED.notify_one();
+}
+
+/// The UI shows other pictures, or in other sizes: what we receive follows (`follow_views`).
+pub(crate) static VIEWS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// What to receive of a remote picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Wanted {
+    /// The best the sender offers (the UI hasn't said how large it's shown).
+    Best,
+    /// Good enough for this many pixels.
+    Size(u32, u32),
+    /// On no screen: nothing.
+    Nothing,
+}
+
+/// What `key` (a `w`×`h` picture at its best) is needed at now.
+pub(crate) fn wanted(key: &str, (w, h): (u32, u32)) -> Wanted {
+    match view_of(key) {
+        Err(()) => Wanted::Nothing,
+        Ok(view) if view.width == u32::MAX || w == 0 || h == 0 => Wanted::Best,
+        Ok(view) => {
+            let (w, h) = fitted(w, h, view, (w, h));
+            Wanted::Size(w, h)
+        }
+    }
 }
 
 /// The box `key` is shown in, if any. Before the UI has said anything (`None`), every picture is
@@ -101,9 +128,26 @@ struct Preview {
     key: Arc<str>,
     sink: FrameSink,
     every: Duration,
-    last: Option<Instant>,
+    /// When the next picture is due.
+    due: Option<Instant>,
     max: (u32, u32),
     pool: Option<Pool>,
+}
+
+/// Whether the frame arriving `now` is shown, at most one per `every`; moves `due` on if so.
+/// Counted from when the last picture was due, not when it came: "at least 1/24 s after the last
+/// one" showed every second frame of a 30 fps camera (15 fps). Up to half a frame early is fine:
+/// frames arriving at the rate aren't skipped for jitter.
+fn on_time(due: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
+    if due.is_some_and(|due| now + every / 2 < due) {
+        return false;
+    }
+    // After a pause, start again from now rather than catch up.
+    *due = Some(match *due {
+        Some(due) if now < due + every => due + every,
+        _ => now + every,
+    });
+    true
 }
 
 struct Pool {
@@ -156,7 +200,7 @@ impl Preview {
             key,
             sink,
             every: Duration::from_micros(1_000_000 / u64::from(fps.max(1))),
-            last: None,
+            due: None,
             max,
             pool,
         }
@@ -165,19 +209,14 @@ impl Preview {
     fn offer(&mut self, buffer: &dyn VideoBuffer) {
         let Ok(view) = view_of(&self.key) else { return };
         let now = Instant::now();
-        // 2 ms of slack: frames arriving exactly at the rate aren't skipped for jitter.
-        if self
-            .last
-            .is_some_and(|last| now - last + Duration::from_millis(2) < self.every)
-        {
-            return;
-        }
         if let Some(pool) = &self.pool
             && pool.busy.load(Ordering::Relaxed) >= pool.workers
         {
             return;
         }
-        self.last = Some(now);
+        if !on_time(&mut self.due, now, self.every) {
+            return;
+        }
         let (w, h) = (buffer.width(), buffer.height());
         if w == 0 || h == 0 {
             return;
@@ -206,19 +245,18 @@ impl Preview {
 
 /// A frame (already at the size to show) as a JPEG.
 fn to_jpeg(i420: &I420Buffer) -> Option<Vec<u8>> {
-    let (tw, th) = (i420.width(), i420.height());
-    let mut rgba = vec![0u8; (tw * th * 4) as usize];
+    let (w, h) = (i420.width(), i420.height());
     let (sy, su, sv) = i420.strides();
     let (y, u, v) = i420.data();
-    // libyuv's "ABGR" is R, G, B, A in memory.
-    yuv_helper::i420_to_abgr(y, sy, u, su, v, sv, &mut rgba, tw * 4, tw as i32, th as i32);
-    let mut jpeg = Vec::with_capacity(rgba.len() / 10);
-    let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 85);
-    if let Err(e) = encoder.encode(&rgba, tw as u16, th as u16, jpeg_encoder::ColorType::Rgba) {
-        warn!("video preview: {e}");
+    // More than the raw picture: a JPEG at this quality never gets there.
+    let mut jpeg = vec![0u8; (w * h * 3 / 2) as usize + 4096];
+    let size = webrtc_sys::yuv_helper::ffi::i420_to_jpeg(y, sy, u, su, v, sv, w, h, 85, &mut jpeg);
+    if size == 0 {
+        warn!("video preview: couldn't make a JPEG ({w}x{h})");
         return None;
     }
-    Some(jpeg)
+    // Sent as is: copied to its real size instead of keeping the large buffer.
+    Some(jpeg[..size].to_vec())
 }
 
 /// Follow a remote camera or screen and send it to the UI until aborted.
@@ -233,7 +271,7 @@ pub(crate) fn watch_remote(
         let mut preview = if screen {
             Preview::with_workers(&key, sink, 60, (1920, 1080), 4)
         } else {
-            Preview::new(&key, sink, 24, (1280, 720))
+            Preview::new(&key, sink, 30, (1280, 720))
         };
         while let Some(frame) = stream.next().await {
             preview.offer(frame.buffer.as_ref());
@@ -449,6 +487,7 @@ pub(crate) async fn share_screen(
     );
     let stop = Arc::new(AtomicBool::new(false));
     let live = Arc::new(Mutex::new(quality));
+    let unwatched = Arc::new(AtomicBool::new(false));
     // Answered at the first frame (its size), so nothing is published (picture or sound)
     // while the desktop's picker is still open, or with an error / "cancelled".
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(u32, u32), String>>();
@@ -464,6 +503,7 @@ pub(crate) async fn share_screen(
     {
         let video = video.clone();
         let stop = stop.clone();
+        let unwatched = unwatched.clone();
         let live = live.clone();
         let ready_tx = ready_tx.clone();
         thread::Builder::new()
@@ -490,6 +530,7 @@ pub(crate) async fn share_screen(
                     let cancelled = cancelled.clone();
                     let live = live.clone();
                     let ready_tx = ready_tx.clone();
+                    let unwatched = unwatched.clone();
                     capturer.start_capture(None, move |result| match result {
                         Ok(frame) => {
                             failures.store(0, Ordering::Relaxed);
@@ -499,6 +540,10 @@ pub(crate) async fn share_screen(
                             }
                             if !seen_frame.swap(true, Ordering::Relaxed) {
                                 answer(&ready_tx, Ok((w as u32, h as u32)));
+                            }
+                            let preview_on = SCREEN_PREVIEW.load(Ordering::Relaxed);
+                            if unwatched.load(Ordering::Relaxed) && !preview_on {
+                                return;
                             }
                             let t0 = Instant::now();
                             let mut buffer = I420Buffer::new(w as u32, h as u32);
@@ -527,7 +572,7 @@ pub(crate) async fn share_screen(
                                 buffer = buffer.scale(sw, sh);
                             }
                             let buffer = send(&video, buffer);
-                            if SCREEN_PREVIEW.load(Ordering::Relaxed) {
+                            if preview_on {
                                 preview.offer(&buffer);
                             }
                             count += 1;
@@ -565,6 +610,9 @@ pub(crate) async fn share_screen(
                 let mut due = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     let fps = live.lock().unwrap().fps.clamp(1, 60);
+                    // Nobody watches: only look now and then, ready for the first viewer.
+                    let fps = if unwatched.load(Ordering::Relaxed) { fps.min(5) } else { fps };
+                    webrtc_sys::desktop_capturer::ffi::set_capture_max_fps(fps);
                     let every = Duration::from_micros(1_000_000 / u64::from(fps));
                     capturer.capture_frame();
                     let failing = failures.load(Ordering::Relaxed);
@@ -613,12 +661,28 @@ pub(crate) async fn share_screen(
         }
     };
     watch_screen_stats(track.clone(), stop.clone());
+    watch_viewers(track.clone(), stop.clone(), unwatched);
     Ok(Capture {
         track,
         stop,
         quality: live,
         size,
     })
+}
+
+/// Notes whether anyone receives the share (dynacast switches every size off otherwise): the
+/// capture then stops converting frames nobody gets.
+fn watch_viewers(track: LocalVideoTrack, stop: Arc<AtomicBool>, unwatched: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while !stop.load(Ordering::Relaxed) {
+            let layers = track.publishing_layers();
+            unwatched.store(
+                !layers.is_empty() && layers.iter().all(|l| !l.active),
+                Ordering::Relaxed,
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
 }
 
 /// Every 5 s while sharing, what each sent layer did: encoder, size, rate, and what viewers
@@ -793,7 +857,7 @@ fn camera_loop(
         }
     };
     let _ = ready.send(Ok((w, h)));
-    let mut preview = Preview::new(preview_key, sink, 24, (640, 480));
+    let mut preview = Preview::new(preview_key, sink, 30, (640, 480));
     while !stop.load(Ordering::Relaxed) {
         let Ok((data, _meta)) = stream.next() else {
             warn!("camera frame lost");
@@ -907,5 +971,43 @@ mod view_tests {
         };
         assert_eq!(fitted(640, 480, huge, (1280, 720)), (640, 480));
         assert_eq!(fitted(2560, 1440, huge, (1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
+    fn jpeg_of_an_odd_picture() {
+        // 5×3: the last column and row have half a colour sample.
+        let mut picture = I420Buffer::new(5, 3);
+        let (y, u, v) = picture.data_mut();
+        y.fill(126);
+        u.fill(128);
+        v.fill(128);
+        let jpeg = to_jpeg(&picture).unwrap();
+        assert_eq!(jpeg[..2], [0xff, 0xd8]);
+        assert_eq!(jpeg[jpeg.len() - 2..], [0xff, 0xd9]);
+    }
+
+    /// Frames shown when `source` fps come in and at most `limit` may be drawn.
+    fn shown(source: u32, limit: u32) -> u32 {
+        let every = Duration::from_micros(1_000_000 / u64::from(limit));
+        let start = Instant::now();
+        let mut due = None;
+        (0..source)
+            .filter(|i| {
+                on_time(
+                    &mut due,
+                    start + Duration::from_secs(1) * *i / source,
+                    every,
+                )
+            })
+            .count() as u32
+    }
+
+    #[test]
+    fn pictures_keep_their_pace() {
+        assert_eq!(shown(30, 30), 30);
+        assert_eq!(shown(25, 30), 25);
+        assert_eq!(shown(60, 60), 60);
+        assert!((23..=25).contains(&shown(30, 24)), "{}", shown(30, 24));
+        assert!((29..=31).contains(&shown(60, 30)), "{}", shown(60, 30));
     }
 }

@@ -16,11 +16,29 @@
 
 #include "livekit/desktop_capturer.h"
 
+#include <atomic>
+
 #include "modules/desktop_capture/desktop_capture_options.h"
 
 using SourceList = webrtc::DesktopCapturer::SourceList;
 
 namespace livekit_ffi {
+
+// AlwyChat patch: without it the desktop hands over every frame it draws (each one copied by
+// the PipeWire thread), whatever the share's frame rate.
+static std::atomic<uint32_t> capture_max_fps{0};
+
+void set_capture_max_fps(uint32_t fps) {
+  capture_max_fps.store(fps);
+}
+
+void DesktopCapturer::follow_max_fps() const {
+  const uint32_t fps = capture_max_fps.load();
+  if (fps != 0 && fps != applied_max_fps) {
+    applied_max_fps = fps;
+    capturer->SetMaxFrameRate(fps);
+  }
+}
 
 std::unique_ptr<DesktopCapturer> new_desktop_capturer(
     DesktopCapturerOptions options) {
@@ -77,6 +95,7 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
 void DesktopCapturer::start(
     rust::Box<DesktopCapturerCallbackWrapper> callback) {
   this->callback = std::move(callback);
+  follow_max_fps();
   capturer->Start(this);
 }
 
@@ -86,6 +105,12 @@ void DesktopCapturer::OnCaptureResult(
   CaptureResult ret_result = CaptureResult::ErrorPermanent;
   switch (result) {
     case webrtc::DesktopCapturer::Result::SUCCESS:
+      // AlwyChat patch: the stream exists only now (the desktop's picker came first), so the
+      // frame rate asked for before is asked again.
+      if (!streaming) {
+        streaming = true;
+        applied_max_fps = 0;
+      }
       ret_result = CaptureResult::Success;
       break;
     case webrtc::DesktopCapturer::Result::ERROR_PERMANENT:

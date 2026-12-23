@@ -18,6 +18,23 @@
 pub mod ffi {
     unsafe extern "C++" {
         include!("livekit/yuv_helper.h");
+        include!("livekit/jpeg.h");
+
+        /// AlwyChat patch: an I420 picture (video range) as a JPEG written into `out`, with the
+        /// libjpeg-turbo inside WebRTC. Returns its size, 0 if it failed or didn't fit.
+        #[allow(clippy::too_many_arguments)]
+        fn i420_to_jpeg(
+            y: &[u8],
+            stride_y: u32,
+            u: &[u8],
+            stride_u: u32,
+            v: &[u8],
+            stride_v: u32,
+            width: u32,
+            height: u32,
+            quality: i32,
+            out: &mut [u8],
+        ) -> usize;
 
         unsafe fn i420_to_argb(
             src_y: *const u8,

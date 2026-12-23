@@ -137,7 +137,8 @@ bool AdmProxy::EnsurePlatformAdmCreated() {
   // WebRTC registered its audio transport before the ADM existed,
   // pass it along so recorded audio actually reaches the pipeline
   if (audio_transport_) {
-    platform_adm_->RegisterAudioCallback(audio_transport_);
+    mic_fix_.set_inner(audio_transport_);
+    platform_adm_->RegisterAudioCallback(&mic_fix_);
   }
 
   // Re-apply any device selection made before the ADM existed
@@ -344,7 +345,9 @@ int32_t AdmProxy::RegisterAudioCallback(webrtc::AudioTransport* transport) {
       synthetic_adm_->RegisterAudioCallback(transport);
     }
     if (platform_adm_) {
-      platform_adm_->RegisterAudioCallback(transport);
+      // ALWYCHAT-PATCH: through OneSidedMicFix (left-only mics).
+      mic_fix_.set_inner(transport);
+      platform_adm_->RegisterAudioCallback(transport ? &mic_fix_ : nullptr);
     }
     return 0;
   });

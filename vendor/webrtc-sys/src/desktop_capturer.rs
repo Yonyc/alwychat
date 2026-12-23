@@ -54,6 +54,9 @@ pub mod ffi {
 
         fn new_desktop_capturer(options: DesktopCapturerOptions) -> UniquePtr<DesktopCapturer>;
         fn capture_frame(self: &DesktopCapturer);
+        /// AlwyChat patch: frames a second to ask the desktop for (PipeWire), from the next
+        /// `start` or `capture_frame` of any capturer. 0 = the library's default (60).
+        fn set_capture_max_fps(fps: u32);
         fn get_source_list(self: &DesktopCapturer) -> Vec<Source>;
         fn select_source(self: &DesktopCapturer, id: u64) -> bool;
         fn start(self: Pin<&mut DesktopCapturer>, callback: Box<DesktopCapturerCallbackWrapper>);

@@ -42,9 +42,16 @@ class DesktopCapturer : public webrtc::DesktopCapturer::Callback {
   rust::Vec<Source> get_source_list() const;
   bool select_source(uint64_t id) const { return capturer->SelectSource(id); }
   void start(rust::Box<DesktopCapturerCallbackWrapper> callback);
-  void capture_frame() const { capturer->CaptureFrame(); }
+  void capture_frame() const {
+    follow_max_fps();
+    capturer->CaptureFrame();
+  }
 
  private:
+  // AlwyChat patch: pass a changed set_capture_max_fps() on to the capturer.
+  void follow_max_fps() const;
+  mutable uint32_t applied_max_fps = 0;
+  bool streaming = false;
   std::unique_ptr<webrtc::DesktopCapturer> capturer;
   std::optional<rust::Box<DesktopCapturerCallbackWrapper>> callback;
 };
@@ -69,4 +76,6 @@ class DesktopFrame {
 };
 
 std::unique_ptr<DesktopCapturer> new_desktop_capturer(DesktopCapturerOptions options);
+// AlwyChat patch (see desktop_capturer.cpp).
+void set_capture_max_fps(uint32_t fps);
 }  // namespace livekit_ffi

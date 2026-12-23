@@ -15,6 +15,7 @@
  */
 
 #include "livekit/audio_track.h"
+#include "livekit/adm_proxy.h"
 
 #include <algorithm>
 #include <iostream>
@@ -86,6 +87,10 @@ bool set_audio_track_volume(rust::Str id, double volume) {
     return false;
   source->SetVolume(volume);
   return true;
+}
+
+void set_mic_gain(double gain) {
+  OneSidedMicFix::mic_gain.store(static_cast<float>(std::clamp(gain, 0.0, 10.0)));
 }
 
 AudioTrack::AudioTrack(std::shared_ptr<RtcRuntime> rtc_runtime,

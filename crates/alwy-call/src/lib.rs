@@ -133,6 +133,12 @@ pub fn devices() -> Result<Devices, String> {
     })
 }
 
+/// "Microphone volume": gain on the microphone before WebRTC's processing (1 = unchanged, up
+/// to 4), for every call and the mic test. Patched webrtc-sys (`OneSidedMicFix`).
+pub fn set_mic_gain(gain: f32) {
+    webrtc_sys::audio_track::ffi::set_mic_gain(f64::from(gain.clamp(0.0, 4.0)));
+}
+
 /// Which devices and audio processing to use (empty IDs: the system default).
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AudioSetup {
@@ -221,6 +227,7 @@ pub struct NativeCall {
     shared: Arc<Mutex<Shared>>,
     events: JoinHandle<()>,
     meter: JoinHandle<()>,
+    views: JoinHandle<()>,
     frames: FrameSink,
     sink: Sink,
     keys: KeyProvider,
@@ -279,6 +286,8 @@ impl NativeCall {
             key_provider.set_key(&identity.into(), index.into(), key);
         }
         let mut options = RoomOptions::default();
+        // Camera and screen go out in several sizes: only encode and send those someone watches.
+        options.dynacast = true;
         // `e2ee` rather than `encryption`: the latter also encrypts data packets, which Element
         // Call doesn't expect. With `None`, our tracks go out in clear but encrypted ones from
         // others are still decrypted.
@@ -349,6 +358,7 @@ impl NativeCall {
             shared.clone(),
             sink.clone(),
         ));
+        let views = tokio::spawn(follow_views(room.clone(), shared.clone()));
         let events = tokio::spawn(follow(
             room.clone(),
             rx,
@@ -363,6 +373,7 @@ impl NativeCall {
             shared,
             events,
             meter,
+            views,
             frames,
             sink,
             keys: key_provider,
@@ -659,9 +670,16 @@ impl NativeCall {
         });
     }
 
+    /// The LiveKit room, to read its statistics (examples/bench.rs).
+    #[cfg(feature = "bench")]
+    pub fn room(&self) -> &Room {
+        &self.room
+    }
+
     pub async fn leave(&self) {
         self.events.abort();
         self.meter.abort();
+        self.views.abort();
         if let Some((_, Some(playing))) = self.soundboard.lock().await.take() {
             playing.abort();
         }
@@ -684,6 +702,7 @@ impl Drop for NativeCall {
     fn drop(&mut self) {
         self.events.abort();
         self.meter.abort();
+        self.views.abort();
         if let Ok(mut shared) = self.shared.lock() {
             shared.camera = None;
             shared.screen = None;
@@ -694,17 +713,14 @@ impl Drop for NativeCall {
     }
 }
 
-/// Send a remote camera or screen to the UI, in the best quality the sender offers (the
-/// server otherwise picks a low simulcast layer for a subscriber that doesn't say).
+/// Send a remote camera or screen to the UI (`follow_views` asks for the size shown: the server
+/// otherwise picks a low simulcast layer for a subscriber that doesn't say).
 fn watch(
     shared: &Mutex<Shared>,
     track: RemoteVideoTrack,
     publication: &RemoteTrackPublication,
     frames: &FrameSink,
 ) {
-    if publication.simulcasted() {
-        publication.set_video_quality(livekit::track::VideoQuality::High);
-    }
     let source = publication.source();
     let sid = track.sid().to_string();
     let mut shared = shared.lock().unwrap();
@@ -713,6 +729,94 @@ fn watch(
     }
     let task = video::watch_remote(track, source == TrackSource::Screenshare, frames.clone());
     shared.watching.insert(sid, task);
+    video::VIEWS_CHANGED.notify_one();
+}
+
+/// How long a picture stays off screen before we stop receiving it (switching windows or tabs
+/// for a moment shouldn't cost a wait for the next full picture).
+const HIDDEN_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Receive others' cameras and screens only as large as the UI shows them, and not at all while
+/// nobody can see them (window minimised, tile off screen): downloading and decoding them was
+/// most of a video call's cost.
+async fn follow_views(room: Arc<Room>, shared: Arc<Mutex<Shared>>) {
+    use livekit::track::TrackDimension;
+    use std::time::{Duration, Instant};
+    use video::Wanted;
+    struct Known {
+        /// The picture at its best (the publication's own copy follows what we ask for).
+        full: (u32, u32),
+        /// What we last asked for.
+        told: Option<Wanted>,
+        hidden_since: Option<Instant>,
+    }
+    let mut known: HashMap<String, Known> = HashMap::new();
+    loop {
+        let mut again: Option<Duration> = None;
+        let mut soon = |wait: Duration| again = Some(again.map_or(wait, |a| a.min(wait)));
+        let watching: HashSet<String> = shared.lock().unwrap().watching.keys().cloned().collect();
+        known.retain(|sid, _| watching.contains(sid));
+        for person in room.remote_participants().values() {
+            for publication in person.track_publications().values() {
+                let sid = publication.sid().to_string();
+                if !watching.contains(&sid) || !publication.is_subscribed() {
+                    continue;
+                }
+                let k = known.entry(sid.clone()).or_insert_with(|| {
+                    let TrackDimension(w, h) = publication.dimension();
+                    Known {
+                        full: (w, h),
+                        told: None,
+                        hidden_since: None,
+                    }
+                });
+                let wanted = video::wanted(&sid, k.full);
+                if wanted != Wanted::Nothing {
+                    k.hidden_since = None;
+                }
+                if Some(wanted) == k.told {
+                    continue;
+                }
+                match wanted {
+                    Wanted::Nothing => {
+                        let since = *k.hidden_since.get_or_insert_with(Instant::now);
+                        let left = HIDDEN_AFTER.saturating_sub(since.elapsed());
+                        if left.is_zero() {
+                            publication.set_enabled(false);
+                            k.told = Some(wanted);
+                        } else {
+                            soon(left);
+                        }
+                    }
+                    // Back on screen first; the size right after (the two requests are sent by
+                    // separate tasks, in no certain order).
+                    _ if k.told == Some(Wanted::Nothing) => {
+                        publication.set_enabled(true);
+                        k.told = None;
+                        soon(Duration::from_millis(200));
+                    }
+                    Wanted::Size(w, h) => {
+                        if publication.simulcasted() {
+                            publication.update_video_dimensions(TrackDimension(w, h));
+                        }
+                        k.told = Some(wanted);
+                    }
+                    Wanted::Best => {
+                        if publication.simulcasted() {
+                            publication.set_video_quality(livekit::track::VideoQuality::High);
+                        }
+                        k.told = Some(wanted);
+                    }
+                }
+            }
+        }
+        match again {
+            Some(wait) => {
+                let _ = tokio::time::timeout(wait, video::VIEWS_CHANGED.notified()).await;
+            }
+            None => video::VIEWS_CHANGED.notified().await,
+        }
+    }
 }
 
 /// "@alex:example.org:DEVICE" → "@alex:example.org".

@@ -103,11 +103,19 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
   }
 
   int nFrameReturned = 0;
-  do {
+  // AlwyChat: upstream retried "while no frame came out" with no limit. A damaged packet
+  // (packet loss, "Decode Error occurred") never gives one, so this thread spun at 100 % for
+  // good: the video stayed black and anything waiting on the decoder froze the app. A few
+  // tries, then an error, so WebRTC asks the sender for a new keyframe.
+  for (int attempt = 0; attempt < 3 && nFrameReturned == 0; attempt++) {
     nFrameReturned = decoder_->Decode(
         input_image.data(), static_cast<int>(input_image.size()),
         CUVID_PKT_TIMESTAMP, input_image.RtpTimestamp());
-  } while (nFrameReturned == 0);
+  }
+  if (nFrameReturned == 0) {
+    RTC_LOG(LS_WARNING) << "nvidia decoder: no frame from this packet, asking a keyframe";
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
 
   is_configured_decoder_ = true;
 
